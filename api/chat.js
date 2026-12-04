@@ -1,3 +1,4 @@
+import { isMomentSourceGrounded, isMomentImageGrounded } from "../lib/momentNarration.js"
 import { isAlbumTopicRelevant } from "../lib/sharedAlbumIntent.js"
 import { buildAlbumVisionMessage } from "../lib/sharedAlbumVision.js"
 import { MOMENT_ALBUM_SCAN_LIMIT, selectMomentAlbumAssets } from "../lib/momentAlbumSelection.js"
@@ -2925,6 +2926,15 @@ ${isManualMomentRequest ? "她明确让小C发一条朋友圈。" : "自然低�
         outcome: "candidate_rejected",
       })
       return null
+    }
+
+    if (!isMomentSourceGrounded(candidate.grounding, candidate.sourceMessageId)) {
+      await completeMomentAudit(auditId, { skip_reason: "source_grounding_failed", outcome: "candidate_rejected" })
+      return null
+    }
+    if (candidate.image && !isMomentImageGrounded(candidate.grounding, candidate.image)) {
+      if (selectedSource.sourceType === "album_asset" || selectedAlbum) return null
+      candidate.image = null
     }
 
     let imageValidationResult = requestedImageId ? "accepted" : "not_requested"

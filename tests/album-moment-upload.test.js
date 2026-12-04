@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import { albumMomentMode, parseAlbumMomentDecision, buildAlbumMomentMessages, processAlbumMomentUploads } from '../lib/albumMomentUpload.js'
 const now=new Date('2026-11-04T06:00:00Z')
 const assets=[{id:58,description:'牛排烤土豆',storage_path:'user/photo.jpg',categories:['美食']}]
-const yes=JSON.stringify({shouldPost:true,asset_id:58,text:'烤土豆的胡椒香气，看着就很有胃口。',audience_fit:'public_share'})
+const yes=JSON.stringify({shouldPost:true,grounding:{source_ref:'album-58',image_ref:'album-58',source_consistent:true,same_event:true,evidence:'同一照片的描述与正文一致'},asset_id:58,text:'烤土豆的胡椒香气，看着就很有胃口。',audience_fit:'public_share'})
 function fake({recovery=false,empty=false,unauthorized=false,signFail=false,finalizeFail=false}={}) {
  const calls=[];let generated=0;let saved=null
  const batch={id:'batch-fixture',asset_ids:[58],mode:'shadow'}

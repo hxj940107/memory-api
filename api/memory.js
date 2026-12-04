@@ -1,3 +1,4 @@
+import { isMomentSourceGrounded, isMomentImageGrounded } from "../lib/momentNarration.js"
 import { generateAssociationCues } from "../lib/memoryAssociationShadow.js"
 import { normalizeMomentCandidateForPublish } from "../lib/momentEventTime.js"
 import { albumMomentMode, processAlbumMomentUploads } from "../lib/albumMomentUpload.js"
@@ -5097,6 +5098,15 @@ async function checkAutonomousMomentConsideration(userId = APP_USER.defaultUserI
     })
     return { checked: 1, model_calls: 1, candidate_created: false, reason: "material_scope_mismatch" }
   }
+
+  if (!isMomentSourceGrounded(candidate.grounding, candidate.sourceMessageId)
+    || (material?.sourceType === "album_asset" && candidate.image
+      && !isMomentImageGrounded(candidate.grounding, candidate.image))) {
+    await updateAutonomousMomentState(userId, state, { now, lastPublishedAt,
+      outcome: "source_grounding_failed", declined: false })
+    return { checked: 1, model_calls: 1, candidate_created: false, reason: "source_grounding_failed" }
+  }
+  if (candidate.image && !isMomentImageGrounded(candidate.grounding, candidate.image)) candidate.image = null
 
   const imageMaterial = candidate.image
     ? resolveMomentMaterial(materials, candidate.image)

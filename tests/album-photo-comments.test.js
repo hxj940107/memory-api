@@ -31,7 +31,7 @@ test('one image-aware call can leave a comment while posting is gated and Shadow
  const f=fixture();let count=0
  const result=await processAlbumMomentUploads({client:f.client,userId:'user',persona:'PERSONA',env:{XIAOC_ALBUM_COMMENTS_ENABLED:'true'},generate:async messages=>{
  count++;assert.match(messages[0].content,/comments和shouldPost分别决定/)
- return JSON.stringify({...JSON.parse(reply),shouldPost:true,asset_id:59,text:'下午茶的颜色很好看。',audience_fit:'public_share'})
+ return JSON.stringify({...JSON.parse(reply),shouldPost:true,grounding:{source_ref:'album-59',image_ref:'album-59',source_consistent:true,same_event:true,evidence:'同一照片的描述与正文一致'},asset_id:59,text:'下午茶的颜色很好看。',audience_fit:'public_share'})
  }})
  assert.equal(count,1);assert.equal(result.comments.inserted,1)
  assert.equal(f.saved.shouldPost,false);assert.equal(f.saved.comments.length,1)
