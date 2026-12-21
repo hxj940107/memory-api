@@ -1230,26 +1230,6 @@ function getMomentLocalTime(date = new Date()) {
   }
 }
 
-function getNextMomentMorning(now = new Date()) {
-  const local = getMomentLocalTime(now)
-  const nextDate = new Date(`${local.date}T00:00:00+08:00`)
-
-  if (local.hour >= 23 || local.hour < 8 || (local.hour === 8 && local.minute < 30)) {
-    if (local.hour >= 23) nextDate.setUTCDate(nextDate.getUTCDate() + 1)
-  }
-
-  const delayMinutes = 9 * 60 + Math.floor(Math.random() * 61)
-  nextDate.setUTCMinutes(nextDate.getUTCMinutes() + delayMinutes)
-
-  return nextDate.toISOString()
-}
-
-function isMomentQuietHours(now = new Date()) {
-  const { hour, minute } = getMomentLocalTime(now)
-
-  return hour < 8 || (hour === 8 && minute < 30) || (hour === 23 && minute >= 30)
-}
-
 function isProactiveQuietHours(now = new Date()) {
   const { hour, minute } = getMomentLocalTime(now)
 
@@ -4731,17 +4711,6 @@ function isMomentCandidateTimeConsistent(candidate, publishTime = new Date()) {
   return { valid: true }
 }
 
-function getDeferredMomentCandidateTime(date) {
-  const target = new Date(date)
-
-  if (isMomentQuietHours(target)) {
-    return getNextMomentMorning(target)
-  }
-
-  target.setUTCMinutes(target.getUTCMinutes() + Math.floor(Math.random() * 61))
-  return target.toISOString()
-}
-
 function formatAutonomousMomentEnvironment(now = new Date()) {
   const local = getMomentLocalTime(now)
   return `当前时间=${local.date} ${String(local.hour).padStart(2, "0")}:${String(local.minute).padStart(2, "0")} Asia/Shanghai`
@@ -4759,15 +4728,7 @@ function formatRecentAutonomousMomentThemes(moments = []) {
 }
 
 function getAutonomousMomentPublishAfter(now = new Date()) {
-  const delay = CONTEXT_BUDGET.momentCandidateMinDelayMinutes + Math.floor(
-    Math.random() * (
-      CONTEXT_BUDGET.momentCandidateMaxDelayMinutes
-      - CONTEXT_BUDGET.momentCandidateMinDelayMinutes
-      + 1
-    )
-  )
-  const target = new Date(now.getTime() + delay * 60 * 1000)
-  return isMomentQuietHours(target) ? getNextMomentMorning(target) : target.toISOString()
+  return now.toISOString()
 }
 
 async function updateAutonomousMomentState(userId, state, {
@@ -4913,16 +4874,6 @@ async function checkAutonomousMomentConsideration(userId = APP_USER.defaultUserI
     return { checked: 0, model_calls: 0, reason: "not_due" }
   }
 
-  if (isMomentQuietHours(now)) {
-    const nextConsiderAt = getNextMomentMorning(now)
-    const { error } = await supabase
-      .from("moment_autonomous_state")
-      .update({ next_consider_at: nextConsiderAt, updated_at: now.toISOString() })
-      .eq("user_id", userId)
-    if (error) throw markAutonomousMomentError(error, "state_update")
-    return { checked: 0, model_calls: 0, reason: "quiet_hours" }
-  }
-
   const since24h = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString()
   const materialSince = new Date(
     now.getTime() - MOMENT_MATERIAL_RETENTION_HOURS * 60 * 60 * 1000
@@ -5011,6 +4962,7 @@ async function checkAutonomousMomentConsideration(userId = APP_USER.defaultUserI
       }), { maxMaterials: 6 }),
     ])
     prompt = buildAutonomousMomentPrompt({
+      persona: systemPrompt,
       environment: formatAutonomousMomentEnvironment(now),
       recentMoments: formatRecentAutonomousMomentThemes(recentMoments),
       materials: formatMomentMaterialsForPrompt(materials),
@@ -5208,18 +5160,6 @@ async function checkPendingMomentCandidates() {
   if (error) throw error
   if (!candidates?.length) return { checked: 0, published: 0, skipped: 0 }
 
-  if (isMomentQuietHours(now)) {
-    const nextPublishAt = getNextMomentMorning(now)
-    const { error: deferError } = await supabase
-      .from("moment_candidates")
-      .update({ publish_after: nextPublishAt, updated_at: nowIso })
-      .in("id", candidates.map((candidate) => candidate.id))
-      .eq("status", "pending")
-
-    if (deferError) throw deferError
-    return { checked: candidates.length, published: 0, skipped: 0, deferred: candidates.length }
-  }
-
   let published = 0
   let skipped = 0
   let deferred = 0
@@ -5237,6 +5177,15 @@ async function checkPendingMomentCandidates() {
     if (claimError || !claimed) continue
 
     try {
+      // Legacy delayed candidates are retired when consumed, never flushed on rollout.
+      if (new Date(candidate.publish_after).getTime() - new Date(candidate.created_at).getTime() > 60 * 1000) {
+        const { error: legacyError } = await supabase.from("moment_candidates")
+          .update({ status: "skipped", skip_reason: "旧延迟候选不再补发", updated_at: nowIso })
+          .eq("id", candidate.id).eq("status", "processing")
+        if (legacyError) throw legacyError
+        skipped += 1
+        continue
+      }
       if (candidate.source_type === "album_upload" && (albumMomentMode() !== "live" || !parseAlbumImageReference(candidate.image_key))) {
         const { error } = await supabase.from("moment_candidates").update({ status: "skipped", skip_reason: "相册触发发布已关闭或授权引用缺失", updated_at: nowIso })
           .eq("id", candidate.id).eq("status", "processing")
@@ -5345,38 +5294,13 @@ async function checkPendingMomentCandidates() {
         continue
       }
 
-      let deferUntil = null
-
-      if (nextAllowedAt && nextAllowedAt.getTime() > Date.now()) {
-        deferUntil = getDeferredMomentCandidateTime(nextAllowedAt)
-      } else if ((dailyResult.count || 0) >= CONTEXT_BUDGET.momentMaxPer24Hours) {
-        deferUntil = getNextMomentMorning(now)
-      }
-
-      if (deferUntil) {
-        if (new Date(deferUntil) >= new Date(candidate.expires_at)) {
-          await supabase
-            .from("moment_candidates")
-            .update({
-              status: "skipped",
-              skip_reason: "发布窗口超过候选有效期",
-              updated_at: new Date().toISOString(),
-            })
-            .eq("id", candidate.id)
-            .eq("status", "processing")
-          skipped += 1
-        } else {
-          await supabase
-            .from("moment_candidates")
-            .update({
-              status: "pending",
-              publish_after: deferUntil,
-              updated_at: new Date().toISOString(),
-            })
-            .eq("id", candidate.id)
-            .eq("status", "processing")
-          deferred += 1
-        }
+      if ((nextAllowedAt && nextAllowedAt.getTime() > Date.now())
+        || (dailyResult.count || 0) >= CONTEXT_BUDGET.momentMaxPer24Hours) {
+        const { error: skipError } = await supabase.from("moment_candidates")
+          .update({ status: "skipped", skip_reason: "发布频率限制，本次不排队", updated_at: nowIso })
+          .eq("id", candidate.id).eq("status", "processing")
+        if (skipError) throw skipError
+        skipped += 1
         continue
       }
 

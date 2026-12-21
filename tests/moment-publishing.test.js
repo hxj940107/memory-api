@@ -142,19 +142,19 @@ test("automatic Moment prompt requires motivation, public fit and temporal persp
 
   assert.doesNotMatch(source, /自动模式下默认 shouldPost: false/)
   assert.doesNotMatch(source, /连续几天没有动态完全正常/)
-  assert.match(source, /具体、可复述的生活事件、原话、互动反差、明确情绪/)
-  assert.match(source, /事件时间不够精确时，不要仅因此拒绝/)
+  const contract = fs.readFileSync(new URL("../lib/momentNarration.js", import.meta.url), "utf8")
+  assert.match(source, /MOMENT_NARRATION_CONTRACT/)
   assert.match(source, /source_message_created_at_utc/)
   assert.match(source, /source_message_created_at_shanghai/)
-  assert.match(source, /散步可以匹配普通街景，debug 可以匹配电脑、代码或书桌场景/)
-  assert.match(source, /强叙事元素必须有当前对话证据/)
-  assert.match(source, /getLocalDateTimeParts\(new Date\(candidate\.eventTime\)\)\.hour/)
-  assert.match(source, /只有“有素材可用”不构成动机/)
-  assert.match(source, /值得对她说不等于适合发朋友圈/)
+  assert.match(contract, /公开资格优先于表达动机/)
+  assert.match(contract, /主要用途是安慰、叮嘱、追问或回答她的问题时，留在私聊/)
+  assert.match(contract, /未经她明确公开或授权的敏感个人状态/)
+  assert.match(contract, /share_mode.*只区分即时事件与历史分享/)
   assert.match(source, /fully_discussed/)
   assert.match(source, /private_only/)
   assert.match(source, /new_reaction/)
-  assert.doesNotMatch(source, /自动模式必须返回一条有当前对话依据的候选/)
+  assert.doesNotMatch(source, /自动模式生成的是稍后发布的候选/)
+
 })
 
 test("pending candidate worker validates text before publishing", () => {
