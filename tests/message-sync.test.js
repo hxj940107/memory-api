@@ -300,7 +300,7 @@ test("chat history loads older messages with a stable cursor and manual pull", (
   assert.match(chatSource, /prependAnchorRef\.current = \{/)
   assert.match(chatSource, /getPrependAnchoredOffset\(anchor, height\)/)
   assert.match(chatSource, /skipNextMessageAutoScrollRef\.current/)
-  assert.match(chatSource, /conversationIdRef\.current !== id/)
+  assert.match(chatSource, /conversationViewRef\.current !== view/)
   assert.match(
     chatSource,
     /silent\s*\? mergeCloudMessages\(current, restoredMessages\)\s*:\s*restoredMessages/,

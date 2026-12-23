@@ -72,7 +72,7 @@ async function getConversationList() {
   }
 }
 
-export async function getBestLastConversation() {
+export async function getBestLastConversation(canPersist = () => true) {
   const localId = await getLocalLastConversation();
 
   try {
@@ -83,23 +83,23 @@ export async function getBestLastConversation() {
     const ids = new Set(conversations.map((item) => item.id));
 
     if (cloudId && ids.has(cloudId)) {
-      await saveLocalLastConversation(cloudId);
+      if (canPersist()) await saveLocalLastConversation(cloudId);
       return cloudId;
     }
 
     if (localId && ids.has(localId)) {
-      await saveLastConversation(localId);
+      if (canPersist()) await saveLastConversation(localId);
       return localId;
     }
 
     const latestConversation = conversations[0];
 
     if (latestConversation) {
-      await saveLastConversation(latestConversation.id);
+      if (canPersist()) await saveLastConversation(latestConversation.id);
       return latestConversation.id;
     }
 
-    await clearLastConversation();
+    if (canPersist()) await clearLastConversation();
     return null;
   } catch (error) {
     console.log("Cloud conversation restore failed:", error);

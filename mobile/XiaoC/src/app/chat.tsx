@@ -51,7 +51,7 @@ import { APP_USER_ID, apiJson, postJson } from "../config/api";
 import {
   clearLastConversation,
   getBestLastConversation,
-  saveLastConversation,
+  saveLocalLastConversation,
 } from "../lib/conversationState";
 import {
   isDiaryText,
@@ -1046,14 +1046,17 @@ export default function ChatScreen() {
     uri: string,
     messageId: string,
     shouldPlay = true,
+    canLoad = () => true,
   ) => audioSessionCoordinator.chatOperation(async () => {
+    if (!canLoad()) return;
     await stopAudioPlayback();
+    if (!canLoad()) return;
     const { sound } = await ExpoAVAudio.Sound.createAsync(
       { uri },
       { shouldPlay, progressUpdateIntervalMillis: 250 },
       updateAudioStatus,
     );
-    if (!audioLifecycleMountedRef.current) {
+    if (!audioLifecycleMountedRef.current || !canLoad()) {
       sound.setOnPlaybackStatusUpdate(null);
       await sound.unloadAsync().catch(() => {});
       return;
@@ -1102,6 +1105,9 @@ export default function ChatScreen() {
 
   const [conversationId, setConversationId] = useState<string | null>(null);
   const conversationIdRef = useRef<string | null>(null);
+  const conversationViewRef = useRef(0);
+  const recordingViewRef = useRef<number | null>(null);
+  const restoreRequestRef = useRef(0);
   const latestCloudMessageIdRef = useRef<string | null>(null);
   const historyRefreshInFlightRef = useRef(false);
   const pendingReplyClientIdRef = useRef<string | null>(null);
@@ -1109,13 +1115,46 @@ export default function ChatScreen() {
   const conversationTitleInitializedRef = useRef(false);
   const lastRestoreRouteKeyRef = useRef<string | null>(null);
 
+  const activateConversation = (id: string | null, hasTitle: boolean) => {
+    if (conversationIdRef.current === id) return;
+    conversationViewRef.current++;
+    conversationIdRef.current = id;
+    setConversationId(id);
+    conversationTitleInitializedRef.current = hasTitle;
+    pendingReplyClientIdRef.current = null;
+    latestCloudMessageIdRef.current = null;
+    setIsTyping(false);
+    setDeliveryNotice(null);
+    setHasOlderHistory(false);
+    setMessages([]);
+    historyLocationModeRef.current = false;
+    setViewingLocatedHistory(false);
+    setLocatedMessageId(null);
+    endLocationHighlight();
+    prependAnchorRef.current = null;
+    skipNextMessageAutoScrollRef.current = false;
+    scrollOffsetYRef.current = 0;
+    contentHeightRef.current = 0;
+    void audioSoundRef.current?.pauseAsync();
+    setExpandedVoiceMessageId(null);
+    setActiveVoiceMessageId(null);
+    setVoicePreparingId(null);
+  };
+
+  const getOrCreateConversationId = () => {
+    if (conversationIdRef.current) return conversationIdRef.current;
+    const id = createLocalMessageId().replace("local_", "chat_");
+    activateConversation(id, false);
+    return id;
+  };
+
   const [drawerVisible, setDrawerVisible] = useState(false);
   const [sharedContextOpenRequestKey, setSharedContextOpenRequestKey] =
     useState(0);
 
   const canSendMessage =
     message.trim().length > 0 || selectedImages.length > 0 || !!selectedFile;
-  const isSendDisabled = !canSendMessage || isTyping;
+  const isSendDisabled = !canSendMessage || isTyping || loadingHistory;
 
   useEffect(() => {
     RNAnimated.timing(sendButtonProgress, {
@@ -1769,6 +1808,7 @@ export default function ChatScreen() {
 
   const returnToLatestMessages = async () => {
     const id = conversationIdRef.current;
+    const view = conversationViewRef.current;
     if (!id || returnToLatestInFlightRef.current) return;
 
     returnToLatestInFlightRef.current = true;
@@ -1782,10 +1822,10 @@ export default function ChatScreen() {
           limit: HISTORY_PAGE_SIZE,
         },
       });
-      if (conversationIdRef.current !== id) return;
+      if (conversationViewRef.current !== view) return;
 
       const restoredMessages = await restoreHistoryItems(data);
-      if (conversationIdRef.current !== id) return;
+      if (conversationViewRef.current !== view) return;
 
       prependAnchorRef.current = null;
       skipNextMessageAutoScrollRef.current = true;
@@ -1809,50 +1849,38 @@ export default function ChatScreen() {
   };
 
   const restoreConversation = async ({ silent = false } = {}) => {
+    const request = silent ? restoreRequestRef.current : ++restoreRequestRef.current;
+    const initialView = conversationViewRef.current;
+    const ownsRestore = () =>
+      audioLifecycleMountedRef.current && restoreRequestRef.current === request;
     try {
       if (!silent) setLoadingHistory(true);
 
       if (shouldStartNewChat && !silent) {
-        const draftConversationId = `chat_${Date.now()}`;
-        prependAnchorRef.current = null;
-        skipNextMessageAutoScrollRef.current = false;
-        scrollOffsetYRef.current = 0;
-        contentHeightRef.current = 0;
-        setConversationId(draftConversationId);
-        conversationIdRef.current = draftConversationId;
-        conversationTitleInitializedRef.current = false;
-        latestCloudMessageIdRef.current = null;
-        setHasOlderHistory(false);
-        setMessages([]);
+        activateConversation(createLocalMessageId().replace("local_", "chat_"), false);
         return;
       }
 
-      const isRestoringLastConversation = !incomingConversationId;
-      const id = incomingConversationId || (await getBestLastConversation());
+      // A polling tick refreshes the open window, even if another device or
+      // a different window has since updated the shared restore pointer.
+      const isRestoringLastConversation = !silent && !incomingConversationId;
+      const id = silent
+        ? conversationIdRef.current
+        : incomingConversationId || (await getBestLastConversation(() =>
+            ownsRestore() && historySyncFocusedRef.current &&
+            conversationViewRef.current === initialView,
+          ));
+      if (!ownsRestore() || conversationViewRef.current !== initialView) return;
 
       if (!id) {
-        const draftConversationId = `chat_${Date.now()}`;
-        setConversationId(draftConversationId);
-        conversationIdRef.current = draftConversationId;
-        conversationTitleInitializedRef.current = false;
-        setHasOlderHistory(false);
-        setLoadingHistory(false);
+        if (!silent) getOrCreateConversationId();
         return;
       }
 
-      setConversationId(id);
-      if (conversationIdRef.current !== id) {
-        void audioSoundRef.current?.pauseAsync();
-        setExpandedVoiceMessageId(null);
-        setActiveVoiceMessageId(null);
-        setVoicePreparingId(null);
-        prependAnchorRef.current = null;
-        skipNextMessageAutoScrollRef.current = false;
-        scrollOffsetYRef.current = 0;
-        contentHeightRef.current = 0;
-      }
-      conversationIdRef.current = id;
-      conversationTitleInitializedRef.current = true;
+      if (!silent) activateConversation(id, true);
+      const view = conversationViewRef.current;
+      const ownsHistory = () =>
+        ownsRestore() && conversationViewRef.current === view;
 
       const locatingMessageId = !silent ? targetMessageId : undefined;
       const data = await apiJson<HistoryItem[]>("/api/history", {
@@ -1865,16 +1893,16 @@ export default function ChatScreen() {
         },
       });
 
-      if (conversationIdRef.current !== id) return;
+      if (!ownsHistory()) return;
 
-      if (isRestoringLastConversation && data.length === 0) {
+      if (
+        isRestoringLastConversation && historySyncFocusedRef.current &&
+        data.length === 0 && !pendingReplyClientIdRef.current
+      ) {
         await clearLastConversation();
-        setConversationId(null);
-        conversationIdRef.current = null;
-        conversationTitleInitializedRef.current = false;
-        latestCloudMessageIdRef.current = null;
-        setHasOlderHistory(false);
-        setMessages([]);
+        if (ownsHistory() && !pendingReplyClientIdRef.current) {
+          activateConversation(null, false);
+        }
         return;
       }
 
@@ -1885,7 +1913,7 @@ export default function ChatScreen() {
         : data;
       const restoredMessages = await restoreHistoryItems(historyData);
 
-      if (conversationIdRef.current !== id) return;
+      if (!ownsHistory()) return;
 
       const pendingReplyClientId = pendingReplyClientIdRef.current;
       if (
@@ -1938,12 +1966,13 @@ export default function ChatScreen() {
     } catch (error) {
       console.log(error);
     } finally {
-      if (!silent) setLoadingHistory(false);
+      if (!silent && ownsRestore()) setLoadingHistory(false);
     }
   };
 
   const loadOlderHistory = async () => {
     const id = conversationIdRef.current;
+    const view = conversationViewRef.current;
     const oldestCloudMessage = messages.find(
       (item) => item.cloudId && item.createdAt,
     );
@@ -1970,11 +1999,11 @@ export default function ChatScreen() {
         },
       });
 
-      if (conversationIdRef.current !== id) return;
+      if (conversationViewRef.current !== view) return;
 
       const restoredMessages = await restoreHistoryItems(data);
 
-      if (conversationIdRef.current !== id) return;
+      if (conversationViewRef.current !== view) return;
 
       if (restoredMessages.length > 0) {
         prependAnchorRef.current = {
@@ -1997,6 +2026,7 @@ export default function ChatScreen() {
   const latestHistoryReaderRef = useRef(createLatestHistoryReader());
   const refreshIfCloudHistoryChanged = async () => {
     const id = conversationIdRef.current;
+    const view = conversationViewRef.current;
 
     if (
       !id ||
@@ -2020,7 +2050,7 @@ export default function ChatScreen() {
         }),
       );
       if (
-        conversationIdRef.current !== id ||
+        conversationViewRef.current !== view ||
         !historySyncFocusedRef.current ||
         AppState.currentState !== "active"
       ) return;
@@ -2045,7 +2075,7 @@ export default function ChatScreen() {
       const routeKey = `${incomingConversationId || "last"}:${shouldStartNewChat ? "new" : "restore"}:${targetMessageId || "latest"}`;
       const routeChanged = lastRestoreRouteKeyRef.current !== routeKey;
       const isInitialRestore =
-        !hasRestoredConversationRef.current || routeChanged;
+        !hasRestoredConversationRef.current || routeChanged || !conversationIdRef.current;
       hasRestoredConversationRef.current = true;
       lastRestoreRouteKeyRef.current = routeKey;
       restoreConversation({ silent: !isInitialRestore });
@@ -2062,69 +2092,80 @@ export default function ChatScreen() {
     }, [incomingConversationId, shouldStartNewChat, targetMessageId]),
   );
 
-  const submitMessage = async (messageToSend: Message) => {
-    const userText =
-      messageToSend.text ||
-      (messageToSend.fileName
-        ? `请读取这个文件：${messageToSend.fileName}`
-        : "请看这张图片。");
-    const imagesToSend = messageToSend.imageAssets || [];
-    const imageUrls = [];
-    const imageKinds: ImageKind[] = [];
-
-    for (const imageToSend of imagesToSend) {
-      const profile = getImageCompressionProfile(
-        imageToSend,
-        imagesToSend.length,
-      );
-      const maxImageSide = profile.maxLongSide;
-      const width = imageToSend.width || maxImageSide;
-      const height = imageToSend.height || maxImageSide;
-      const longestSide = Math.max(width, height);
-      const resizeAction =
-        longestSide > maxImageSide
-          ? [
-              {
-                resize:
-                  width >= height
-                    ? { width: maxImageSide }
-                    : { height: maxImageSide },
-              },
-            ]
-          : [];
-
-      const compressedImage = await ImageManipulator.manipulateAsync(
-        imageToSend.uri,
-        resizeAction,
-        {
-          compress: profile.quality,
-          format: ImageManipulator.SaveFormat.JPEG,
-          base64: true,
-        },
-      );
-
-      if (compressedImage.base64) {
-        imageUrls.push(`data:image/jpeg;base64,${compressedImage.base64}`);
-        imageKinds.push(profile.kind);
-      }
+  const submitMessage = async (
+    messageToSend: Message,
+    id = getOrCreateConversationId(),
+    view = conversationViewRef.current,
+  ) => {
+    const ownsView = () =>
+      audioLifecycleMountedRef.current &&
+      conversationIdRef.current === id &&
+      conversationViewRef.current === view;
+    const isVisible = () => ownsView() && historySyncFocusedRef.current;
+    const clientMessageId = messageToSend.clientId || messageToSend.id;
+    const shouldInitializeTitle = ownsView() && !conversationTitleInitializedRef.current;
+    if (ownsView()) {
+      pendingReplyClientIdRef.current = clientMessageId;
+      setDeliveryNotice(null);
+      setIsTyping(true);
     }
 
-    const clientMessageId = messageToSend.clientId || messageToSend.id;
-    pendingReplyClientIdRef.current = clientMessageId;
-    setDeliveryNotice(null);
-    setIsTyping(true);
-
     const slowReplyTimer = setTimeout(() => {
-      if (pendingReplyClientIdRef.current === clientMessageId) {
+      if (ownsView() && pendingReplyClientIdRef.current === clientMessageId) {
         setDeliveryNotice("这次回复有点慢，我还在等。");
       }
     }, 10_000);
-
-    setTimeout(() => {
-      scrollToLatestMessage(true);
+    const scrollTimer = setTimeout(() => {
+      if (isVisible()) scrollToLatestMessage(true);
     }, 100);
 
     try {
+      const userText =
+        messageToSend.text ||
+        (messageToSend.fileName
+          ? `请读取这个文件：${messageToSend.fileName}`
+          : "请看这张图片。");
+      const imagesToSend = messageToSend.imageAssets || [];
+      const imageUrls = [];
+      const imageKinds: ImageKind[] = [];
+
+      for (const imageToSend of imagesToSend) {
+        const profile = getImageCompressionProfile(
+          imageToSend,
+          imagesToSend.length,
+        );
+        const maxImageSide = profile.maxLongSide;
+        const width = imageToSend.width || maxImageSide;
+        const height = imageToSend.height || maxImageSide;
+        const longestSide = Math.max(width, height);
+        const resizeAction =
+          longestSide > maxImageSide
+            ? [
+                {
+                  resize:
+                    width >= height
+                      ? { width: maxImageSide }
+                      : { height: maxImageSide },
+                },
+              ]
+            : [];
+
+        const compressedImage = await ImageManipulator.manipulateAsync(
+          imageToSend.uri,
+          resizeAction,
+          {
+            compress: profile.quality,
+            format: ImageManipulator.SaveFormat.JPEG,
+            base64: true,
+          },
+        );
+
+        if (compressedImage.base64) {
+          imageUrls.push(`data:image/jpeg;base64,${compressedImage.base64}`);
+          imageKinds.push(profile.kind);
+        }
+      }
+
       const selectedModel = await getSelectedChatModel();
 
       const data = await postJson<ChatResponse>(
@@ -2133,7 +2174,7 @@ export default function ChatScreen() {
           user_id: APP_USER_ID,
           message: userText,
           client_message_id: clientMessageId,
-          conversation_id: conversationId,
+          conversation_id: id,
           model: selectedModel.id,
           imageUrl: imageUrls[0],
           imageUrls,
@@ -2149,21 +2190,38 @@ export default function ChatScreen() {
         },
       );
 
-      if (data.conversation_id) {
-        setConversationId(data.conversation_id);
-        conversationIdRef.current = data.conversation_id;
-
-        await saveLastConversation(data.conversation_id);
-
-        if (!conversationTitleInitializedRef.current) {
-          await postJson("/api/conversation-title", {
-            user_id: APP_USER_ID,
-            conversation_id: data.conversation_id,
-            message: userText,
-          });
-          conversationTitleInitializedRef.current = true;
-        }
+      if (data.conversation_id && data.conversation_id !== id) {
+        throw new Error("Chat response conversation does not match the submitted conversation");
       }
+
+      if (data.conversation_id && isVisible()) {
+        void saveLocalLastConversation(id).catch((error) => {
+          console.log("Local conversation restore save failed:", error);
+        });
+      }
+
+      if (data.conversation_id && shouldInitializeTitle && !data.processing) {
+        // The reply may finish after navigation. The title still belongs to
+        // the submitted window, even when its messages are no longer visible.
+        if (ownsView()) conversationTitleInitializedRef.current = true;
+        await postJson("/api/conversation-title", {
+          user_id: APP_USER_ID,
+          conversation_id: id,
+          message: userText,
+        }).catch((error) => {
+          if (ownsView()) conversationTitleInitializedRef.current = false;
+          console.log("Chat title initialization failed:", error);
+        });
+      }
+
+      if (!data.processing) {
+        await saveChatUsageFromResponse({
+          model: data.model || selectedModel.id,
+          usage: data.usage,
+        }).catch((error) => console.log("Chat usage save failed:", error));
+      }
+
+      if (!ownsView()) return;
 
       if (data.processing) {
         setMessages((prev) =>
@@ -2176,15 +2234,12 @@ export default function ChatScreen() {
         );
         setDeliveryNotice("回复还在同步，不用重复发送。");
         [1500, 5000, 15_000].forEach((delay) => {
-          setTimeout(refreshIfCloudHistoryChanged, delay);
+          setTimeout(() => {
+            if (isVisible()) void refreshIfCloudHistoryChanged();
+          }, delay);
         });
         return;
       }
-
-      await saveChatUsageFromResponse({
-        model: data.model || selectedModel.id,
-        usage: data.usage,
-      });
 
       setMessages((prev) =>
         reconcileLocalMessageCloudId(
@@ -2214,10 +2269,11 @@ export default function ChatScreen() {
       const assistantAttachments = assistantCloudId
         ? await hydrateGeneratedImageAttachments(
             assistantCloudId,
-            data.conversation_id || conversationIdRef.current || "",
+            id,
             data.attachments || [],
           )
         : data.attachments || [];
+      if (!ownsView()) return;
       const assistantMessage: Message = {
         id: assistantCloudId || createLocalMessageId(),
         cloudId: assistantCloudId || undefined,
@@ -2246,13 +2302,13 @@ export default function ChatScreen() {
               action: "prepare_playback",
               presentation: "voice_reply",
               user_id: APP_USER_ID,
-              conversation_id:
-                data.conversation_id || conversationIdRef.current,
+              conversation_id: id,
               message_id: assistantCloudId,
             },
             { timeoutMs: 45_000 },
           );
 
+          if (!ownsView()) return;
           const voiceMessage: Message = {
             ...assistantMessage,
             metadata: {
@@ -2261,13 +2317,16 @@ export default function ChatScreen() {
             },
           };
           setMessages((prev) => upsertCloudMessage(prev, voiceMessage));
-          await loadAudio(voiceResult.url, assistantMessage.id, false);
+          if (isVisible()) await loadAudio(voiceResult.url, assistantMessage.id, false, isVisible);
         } catch (voiceError) {
           console.log("Requested voice reply preparation failed:", voiceError);
+          if (!ownsView()) return;
           setMessages((prev) => upsertCloudMessage(prev, assistantMessage));
-          Alert.alert("这次语音没准备好", "已经为你保留了小C的文字回复。");
+          if (isVisible()) {
+            Alert.alert("这次语音没准备好", "已经为你保留了小C的文字回复。");
+          }
         } finally {
-          setIsTyping(false);
+          if (ownsView()) setIsTyping(false);
         }
       } else {
         setMessages((prev) =>
@@ -2279,6 +2338,7 @@ export default function ChatScreen() {
       }
     } catch (error) {
       console.log("CHAT ERROR:", error);
+      if (!ownsView()) return;
 
       const failure = classifyChatDeliveryFailure(error);
 
@@ -2292,7 +2352,9 @@ export default function ChatScreen() {
         );
         setDeliveryNotice(failure.notice);
         [1500, 5000, 15_000, 30_000].forEach((delay) => {
-          setTimeout(refreshIfCloudHistoryChanged, delay);
+          setTimeout(() => {
+            if (isVisible()) void refreshIfCloudHistoryChanged();
+          }, delay);
         });
       } else {
         pendingReplyClientIdRef.current = null;
@@ -2306,6 +2368,7 @@ export default function ChatScreen() {
       }
     } finally {
       clearTimeout(slowReplyTimer);
+      clearTimeout(scrollTimer);
     }
   };
 
@@ -2487,8 +2550,9 @@ export default function ChatScreen() {
   };
 
   const sendMessage = async () => {
-    if (isSendDisabled) return;
+    if (isSendDisabled || pendingReplyClientIdRef.current) return;
 
+    const id = getOrCreateConversationId();
     const localMessageId = createLocalMessageId();
     const newMessage: Message = {
       id: localMessageId,
@@ -2512,16 +2576,12 @@ export default function ChatScreen() {
 
     setMessages((prev) => [...prev, newMessage]);
 
-    setTimeout(() => {
-      scrollToLatestMessage(true);
-    }, 100);
-
     setMessage("");
     setReplyModeOverride("follow");
     setSelectedImages([]);
     setSelectedFile(null);
 
-    await submitMessage(newMessage);
+    await submitMessage(newMessage, id);
   };
 
   const toggleUserVoiceTranscript = (item: Message) => {
@@ -2590,11 +2650,10 @@ export default function ChatScreen() {
   };
 
   const sendRecordedVoice = async (uri: string, durationSeconds: number) => {
-    const id = conversationIdRef.current || `chat_${Date.now()}`;
-    if (!conversationIdRef.current) {
-      setConversationId(id);
-      conversationIdRef.current = id;
-    }
+    const id = getOrCreateConversationId();
+    const view = conversationViewRef.current;
+    const ownsView = () =>
+      audioLifecycleMountedRef.current && conversationViewRef.current === view;
     const localMessageId = createLocalMessageId();
     const pendingMessage: Message = {
       id: localMessageId,
@@ -2632,12 +2691,15 @@ export default function ChatScreen() {
         text: result.transcript,
         metadata: { userVoice: result.voice },
       };
-      setMessages((prev) =>
-        prev.map((item) => (item.id === localMessageId ? readyMessage : item)),
-      );
-      await submitMessage(readyMessage);
+      if (ownsView()) {
+        setMessages((prev) =>
+          prev.map((item) => (item.id === localMessageId ? readyMessage : item)),
+        );
+      }
+      await submitMessage(readyMessage, id, view);
     } catch (error) {
       console.log("User voice send failed:", error);
+      if (!ownsView()) return;
       setMessages((prev) =>
         prev.map((item) =>
           item.id === localMessageId ? { ...item, status: "failed" } : item,
@@ -2649,12 +2711,13 @@ export default function ChatScreen() {
         : detail.includes("Request timeout")
           ? "语音识别超时了，稍后再试一次。"
           : "可以稍后再试，或者重新录一遍。";
-      Alert.alert("这段语音没有发出去", explanation);
+      if (historySyncFocusedRef.current) Alert.alert("这段语音没有发出去", explanation);
     }
   };
 
   const startUserVoiceRecording = async () => audioSessionCoordinator.chatOperation(async () => {
-    if (isTyping || userVoiceRecordingRef.current) return;
+    if (isTyping || loadingHistory || userVoiceRecordingRef.current) return;
+    const view = conversationViewRef.current;
     recordingIntentRef.current = true;
     const permission = await ExpoAVAudio.requestPermissionsAsync();
     if (!permission.granted) {
@@ -2664,7 +2727,7 @@ export default function ChatScreen() {
       }
       return;
     }
-    if (!recordingIntentRef.current) return;
+    if (!recordingIntentRef.current || conversationViewRef.current !== view) return;
     try {
       await stopAudioPlayback();
       await ExpoAVAudio.setAudioModeAsync({
@@ -2672,7 +2735,7 @@ export default function ChatScreen() {
         playsInSilentModeIOS: true,
         staysActiveInBackground: false,
       });
-      if (!recordingIntentRef.current) {
+      if (!recordingIntentRef.current || conversationViewRef.current !== view) {
         await ExpoAVAudio.setAudioModeAsync({
           allowsRecordingIOS: false,
           playsInSilentModeIOS: true,
@@ -2683,7 +2746,7 @@ export default function ChatScreen() {
       const { recording } = await ExpoAVAudio.Recording.createAsync(
         ExpoAVAudio.RecordingOptionsPresets.HIGH_QUALITY,
       );
-      if (!recordingIntentRef.current || !audioLifecycleMountedRef.current) {
+      if (!recordingIntentRef.current || !audioLifecycleMountedRef.current || conversationViewRef.current !== view) {
         await recording.stopAndUnloadAsync().catch(() => {});
         const abandonedUri = recording.getURI();
         if (abandonedUri) {
@@ -2699,6 +2762,7 @@ export default function ChatScreen() {
         return;
       }
       userVoiceRecordingRef.current = recording;
+      recordingViewRef.current = view;
       recordingStartedAtRef.current = Date.now();
       setIsRecordingVoice(true);
       userVoiceRecordingTimeoutRef.current = setTimeout(() => {
@@ -2730,6 +2794,8 @@ export default function ChatScreen() {
     recordingIntentRef.current = false;
     const recording = userVoiceRecordingRef.current;
     if (!recordingStartedAtRef.current || !recording) return;
+    const view = recordingViewRef.current;
+    recordingViewRef.current = null;
     recordingStartedAtRef.current = null;
     userVoiceRecordingRef.current = null;
     if (userVoiceRecordingTimeoutRef.current) {
@@ -2764,7 +2830,7 @@ export default function ChatScreen() {
       });
       const durationSeconds =
         Number(statusBeforeStop.durationMillis || 0) / 1000;
-      if (cancelled) {
+      if (cancelled || conversationViewRef.current !== view || !historySyncFocusedRef.current) {
         if (uri) {
           await FileSystem.deleteAsync(uri, { idempotent: true }).catch(
             () => {},
@@ -2883,6 +2949,7 @@ export default function ChatScreen() {
   }, []);
 
   const retryMessage = async (messageToRetry: Message) => {
+    if (pendingReplyClientIdRef.current) return;
     setMessages((prev) =>
       prev.map((item) =>
         item.id === messageToRetry.id

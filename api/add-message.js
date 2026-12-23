@@ -2,6 +2,7 @@ import { createClient } from '@supabase/supabase-js'
 import { requireRequestIdentity } from '../lib/requestIdentity.js'
 import { GENERATED_FILES_BUCKET } from '../lib/generatedFiles.js'
 import { normalizeMessageVoiceAsset } from '../lib/messageVoice.js'
+import { recordLastConversation } from '../lib/lastConversationState.js'
 
 const supabase = createClient(
   process.env.SUPABASE_URL,
@@ -125,6 +126,18 @@ export default async function handler(req, res) {
         console.error(conversationError)
       }
 
+    }
+
+    if (role === "user" && data?.[0]?.created_at) {
+      try {
+        await recordLastConversation(supabase, {
+          userId: user_id,
+          conversationId: conversation_id,
+          userMessageCreatedAt: data[0].created_at,
+        })
+      } catch (error) {
+        console.error("user conversation state update failed:", error)
+      }
     }
 
     return res.status(200).json({

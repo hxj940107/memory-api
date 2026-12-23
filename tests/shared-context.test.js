@@ -212,7 +212,7 @@ assert.match(memory, /eq\("status", "active"\)/)
 assert.match(memory, /ensureSharedContextConversation/)
 
 const mobileChat = fs.readFileSync("mobile/XiaoC/src/app/chat.tsx", "utf8")
-assert.match(mobileChat, /const draftConversationId = `chat_\$\{Date\.now\(\)\}`/)
+assert.match(mobileChat, /activateConversation\(createLocalMessageId\(\)\.replace\("local_", "chat_"\), false\)/)
 assert.match(mobileChat, /conversationTitleInitializedRef/)
 assert.match(mobileChat, /openRequestKey=\{sharedContextOpenRequestKey\}/)
 

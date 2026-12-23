@@ -133,10 +133,10 @@ test("a one-shot voice reply stays behind typing dots, then renders as voice wit
     chat.indexOf("const shouldPrepareVoiceReply"),
     chat.indexOf("} catch (error) {", chat.indexOf("const shouldPrepareVoiceReply")),
   )
-  assert.match(requestedReplyBlock, /loadAudio\(voiceResult\.url, assistantMessage\.id, false\)/)
+  assert.match(requestedReplyBlock, /loadAudio\(voiceResult\.url, assistantMessage\.id, false, isVisible\)/)
   assert.match(requestedReplyBlock, /presentation: "voice_reply"/)
   assert.match(requestedReplyBlock, /setMessages\(\(prev\) => upsertCloudMessage\(prev, voiceMessage\)\)/)
-  assert.match(requestedReplyBlock, /finally \{\s*setIsTyping\(false\)/)
+  assert.match(requestedReplyBlock, /finally \{\s*if \(ownsView\(\)\) setIsTyping\(false\)/)
   assert.match(chat, /voiceAsset\?\.presentation === "voice_reply"/)
   assert.match(chat, /isVoiceReply \|\|\s*expandedVoiceMessageId === item\.id/)
   assert.match(chat, /options: \["取消", isRevealed \? "收起文字" : "转文字"\]/)

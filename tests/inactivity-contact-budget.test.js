@@ -154,6 +154,7 @@ test("unrelated prompt templates, Persona and generation settings remain unchang
     // Optional activity reads/volatile context have dedicated tests. Inactivity
     // generation and the remainder of main-chat assembly still compare exactly.
     const withoutActivity = text => file !== 'api/chat.js' ? text : text
+      .replace(/    \/\/ 6\.5 update current conversation \(cross-device sync\)\n[\s\S]*?(?=    \/\/ 7\. memory write)/, '')
       // Synthetic keepalive gates have separate execution tests; cache assembly stays strict.
       .replace('  isBp1CacheKeepaliveEnabled,\n', '')
       .replace('  if (!isBp1CacheKeepaliveEnabled()) return null\n', '')

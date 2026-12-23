@@ -58,6 +58,8 @@ test("chat separates prepend anchoring from initial and new-message auto-scroll"
 test("conversation switches invalidate stale prepend anchors and stale page results stay guarded", () => {
   const source = readFileSync("mobile/XiaoC/src/app/chat.tsx", "utf8")
 
-  assert.match(source, /conversationIdRef\.current !== id[\s\S]*prependAnchorRef\.current = null/)
-  assert.ok((source.match(/if \(conversationIdRef\.current !== id\) return;/g) || []).length >= 2)
+  const activate = source.slice(source.indexOf("const activateConversation"), source.indexOf("const getOrCreateConversationId"))
+  assert.match(activate, /if \(conversationIdRef\.current === id\) return;/)
+  assert.match(activate, /prependAnchorRef\.current = null/)
+  assert.ok((source.match(/if \(conversationViewRef\.current !== view\) return;/g) || []).length >= 2)
 })

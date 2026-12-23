@@ -4125,22 +4125,6 @@ console.log("======================================\n")
       })())
     }
 
-    // 6.5 update current conversation (cross-device sync)
-    waitUntil((async () => {
-      try {
-        await supabase
-          .from("user_state")
-          .upsert({
-            user_id,
-            last_conversation_id: cid,
-            last_conversation: cid,
-            updated_at: new Date().toISOString()
-          })
-      } catch (err) {
-        console.error("user state update failed:", err)
-      }
-    })())
-
     // 7. memory write
 
     const lastUserMessage = [...history]

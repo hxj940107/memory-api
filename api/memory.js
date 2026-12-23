@@ -3180,28 +3180,40 @@ async function consumePendingInactivityWithEventMessage({
 }
 
 async function getLastConversationId(user_id) {
-  const { data: state } = await supabase
+  const { data: state, error: stateError } = await supabase
     .from("user_state")
     .select("last_conversation_id,last_conversation")
     .eq("user_id", user_id)
     .maybeSingle()
+  if (stateError) throw stateError
 
-  if (state?.last_conversation_id || state?.last_conversation) {
-    return state.last_conversation_id || state.last_conversation
+  const lastConversationId = state?.last_conversation_id || state?.last_conversation
+  if (lastConversationId) {
+    const { data: selected, error } = await supabase
+      .from("conversations")
+      .select("conversation_id")
+      .eq("user_id", user_id)
+      .eq("conversation_id", lastConversationId)
+      .maybeSingle()
+    if (error) throw error
+    if (selected) return selected.conversation_id
   }
 
-  const { data: latest } = await supabase
+  const { data: latest, error: latestError } = await supabase
     .from("conversations")
     .select("conversation_id")
     .eq("user_id", user_id)
     .order("created_at", { ascending: false })
     .limit(1)
     .maybeSingle()
+  if (latestError) throw latestError
 
   return latest?.conversation_id || `chat_${Date.now()}`
 }
 
 async function saveProactiveMessage({ user_id, conversation_id, content, task, metadata = {} }) {
+  // Delivery is scoped to the target window. It does not select that window
+  // for the user, including when a worker replays an already delivered task.
   if (task.id) {
     const { data: existingMessage, error: existingError } = await supabase
       .from("messages")
@@ -3214,14 +3226,6 @@ async function saveProactiveMessage({ user_id, conversation_id, content, task, m
 
     if (existingError) throw existingError
     if (existingMessage?.id) {
-      await supabase
-        .from("user_state")
-        .upsert({
-          user_id,
-          last_conversation_id: existingMessage.conversation_id || conversation_id,
-          last_conversation: existingMessage.conversation_id || conversation_id,
-          updated_at: new Date().toISOString(),
-        })
       return String(existingMessage.id)
     }
   }
@@ -3266,15 +3270,6 @@ async function saveProactiveMessage({ user_id, conversation_id, content, task, m
         title: trimText(content, 20) || "小C",
       })
   }
-
-  await supabase
-    .from("user_state")
-    .upsert({
-      user_id,
-      last_conversation_id: conversation_id,
-      last_conversation: conversation_id,
-      updated_at: new Date().toISOString(),
-    })
 
   let pushDiagnostics = {
     attempted: false,

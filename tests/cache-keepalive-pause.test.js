@@ -47,9 +47,10 @@ test('normal cache builder, TTL, model configuration and request builder are byt
   for(const file of ['lib/promptCaching.js','lib/claudeRequest.js','lib/aiConfig.js','lib/coreMemorySnapshot.js']) {
     assert.equal(readFileSync(file,'utf8'),execFileSync('git',['show',`HEAD:${file}`],{encoding:'utf8'}))
   }
-  // Strip only the three synthetic-keepalive additions, then compare entire chat.
-  const stripped=chat.replace('  isBp1CacheKeepaliveEnabled,\n','')
+  // The keepalive switch and restore-pointer writes are tested separately.
+  const withoutRouting = source => source.replace('  isBp1CacheKeepaliveEnabled,\n','')
     .replace('  if (!isBp1CacheKeepaliveEnabled()) return null\n','')
     .replace('      if (!isBp1CacheKeepaliveEnabled()) {\n        return res.status(200).json({ success: true, skipped: true, reason: "bp1_cache_keepalive_disabled" })\n      }\n','')
-  assert.equal(stripped,execFileSync('git',['show','HEAD:api/chat.js'],{encoding:'utf8'}))
+    .replace(/    \/\/ 6\.5 update current conversation \(cross-device sync\)\n[\s\S]*?(?=    \/\/ 7\. memory write)/, '')
+  assert.equal(withoutRouting(chat),withoutRouting(execFileSync('git',['show','HEAD:api/chat.js'],{encoding:'utf8'})))
 })
