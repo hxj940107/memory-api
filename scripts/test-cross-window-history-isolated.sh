@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+node_bin=$(command -v node)
+isolated=$(mktemp -d /tmp/xiaoc-cross-window-synthetic.XXXXXX)
+trap 'rm -rf "$isolated"' EXIT
+mkdir -p "$isolated/api" "$isolated/lib" "$isolated/tests"
+
+# Copy only source needed by the synthetic suite. Never link the workspace,
+# its tmp directories, local configuration, or any historical backup.
+for path in \
+  api/chat.js lib/aiConfig.js lib/assistantOutput.js lib/claudeRequest.js \
+  lib/activeConversationContext.js lib/mainChatFixedRules.js lib/userSourceEvidence.js \
+  lib/crossWindowHistory.js lib/dynamicContextBudget.js lib/memoryEventCapture.js \
+  lib/memoryJudge.js lib/promptCaching.js lib/xiaocMemoryEmbedding.js \
+  lib/xiaocMemoryNativeCapture.js lib/xiaocMemoryObservationAudit.js \
+  supabase_xiaoc_memory_event_capture.sql supabase_xiaoc_memory_event_reevaluation_hardening.sql \
+  tests/cross-window-history.test.js tests/active-conversation-context.test.js \
+  tests/memory-event-capture.test.js tests/prompt-caching.test.js
+do
+  cp "$repo/$path" "$isolated/$path"
+done
+printf '%s\n' '{"type":"module"}' > "$isolated/package.json"
+printf '%s\n' 'globalThis.fetch = () => { throw new Error("network disabled in synthetic tests") }' \
+  > "$isolated/no-network.mjs"
+# macOS reports /tmp paths via /private/tmp. Grant only the resolved directory.
+cd "$isolated"
+isolated=$(pwd -P)
+env -i HOME="$isolated" PATH="/usr/bin:/bin" "$node_bin" \
+  --permission --allow-fs-read="$isolated" --test-isolation=none --import ./no-network.mjs \
+  --test tests/cross-window-history.test.js tests/active-conversation-context.test.js \
+  tests/memory-event-capture.test.js tests/prompt-caching.test.js

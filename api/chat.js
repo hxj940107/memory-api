@@ -113,6 +113,11 @@ import {
 } from "../lib/inactivityReachOut.js"
 import { MAIN_CHAT_FIXED_RULES } from "../lib/mainChatFixedRules.js"
 import {
+  CROSS_WINDOW_HISTORY_TOOL,
+  buildCrossWindowToolTurn,
+  canOfferCrossWindowHistory,
+} from "../lib/crossWindowHistory.js"
+import {
   LEGACY_CORE_MEMORY_BUCKET_IDS,
 } from "../lib/dynamicMemoryFilter.js"
 import {
@@ -3772,6 +3777,13 @@ if (requestSourceMode === "real_album_source") {
   messages.push(buildContextualPromptMessage(ALBUM_CONVERSATION_GUIDANCE))
   messages.push(buildContextualPromptMessage("本轮明确要求操作真实共享相册：必须先 browse 按她提到的地点、场景等关键词获取本次授权候选。她要看照片时，继续 view 相关ID（一次最多3张），实际收到原图再回答；她要求把照片发来时用 send，真实图片会随回复显示；发朋友圈才需要 select。只能依据真实工具结果回答，不能凭历史能力说明声称无法访问；只读描述/标签不等于看过原图。发朋友圈是后续异步判断，工具选择成功不等于发布成功。"))
 }
+const historyToolOffered = ownedAuthoritative && !mainChatOptions.tools.length
+  && !forcedWebSearch && !generatedFileRequest
+  && !isDiaryRequest && !isManualMomentRequest && !normalizedImageUrls.length && !hasFileText
+  && req.identity?.legacyUserId === user_id
+  && canOfferCrossWindowHistory({ identity: req.identity, currentMessage: message })
+if (historyToolOffered) mainChatOptions.tools = [CROSS_WINDOW_HISTORY_TOOL]
+
 let llm = await callLLM(messages, selectedChatModel, mainChatOptions)
 const mainChatLlmCalls = [{
   request_purpose: "normal_chat",
@@ -3779,6 +3791,37 @@ const mainChatLlmCalls = [{
   usage: llm.usage || {},
 }]
 let reply = llm.reply
+const historyTurn = historyToolOffered ? await buildCrossWindowToolTurn({
+  rawMessage: llm.raw?.choices?.[0]?.message,
+  client: supabase,
+  owner: req.identity.legacyUserId,
+  conversationId: cid,
+  currentMessage: message,
+  at: userMessageCreatedAt || new Date(),
+}) : null
+let crossWindowHistoryDerived = false
+if (historyTurn) {
+  console.log("CROSS WINDOW HISTORY", {
+    status: historyTurn.status,
+    evidence_count: historyTurn.evidenceCount,
+    elapsed_ms: historyTurn.elapsedMs,
+  })
+  try {
+    llm = await callLLM([...messages, ...historyTurn.messages], selectedChatModel, {
+      ...mainChatOptions, tool_choice: "none",
+    })
+    mainChatLlmCalls.push({
+      request_purpose: "normal_chat_after_cross_window_history",
+      model: selectedChatModel,
+      usage: llm.usage || {},
+    })
+    crossWindowHistoryDerived = historyTurn.evidenceCount > 0
+    reply = llm.reply && llm.reply !== "..." ? llm.reply : "我还没对上是哪一段，你能给我一点线索吗？"
+  } catch {
+    console.error("cross-window history response failed")
+    reply = "我刚才没能把那段接起来。你愿意再给我一点线索吗？"
+  }
+}
 let selectedChatAlbum = null
 let sentAlbumAttachments = []
 const albumSeen = new Map()
@@ -3787,7 +3830,7 @@ for (let step = 0; step < 3; step++) {
   const rawMessage = llm.raw?.choices?.[0]?.message
   const calls = rawMessage?.tool_calls || []
   const albumCall = calls.find(call => call.function?.name === "shared_album")
-  if (!albumCall) break
+  if (historyTurn || !albumCall) break
   const results = []
   const visionPhotos = []
   for (const call of calls) {
@@ -3817,8 +3860,8 @@ for (let step = 0; step < 3; step++) {
   mainChatLlmCalls.push({ request_purpose: "normal_chat_after_album_tool", model: selectedChatModel, usage: llm.usage || {} })
   reply = llm.reply
 }
-const imageToolCall = parseChatImageToolCall(llm.raw?.choices?.[0]?.message)
-const fallbackSearchQuery = requestSourceMode !== "real_album_source" && !imageToolCall && !webSearch ? parseWebSearchRequest(reply) : ""
+const imageToolCall = historyTurn ? null : parseChatImageToolCall(llm.raw?.choices?.[0]?.message)
+const fallbackSearchQuery = !historyTurn && requestSourceMode !== "real_album_source" && !imageToolCall && !webSearch ? parseWebSearchRequest(reply) : ""
 
 if (fallbackSearchQuery) {
   mainChatLlmCalls[0].request_purpose = "normal_chat_pre_web_search"
@@ -3848,7 +3891,9 @@ ${fallbackWebSearch}
       messages[messages.length - 1]
     ]
 
-    llm = await callLLM(searchedMessages, selectedChatModel, mainChatOptions)
+    llm = await callLLM(searchedMessages, selectedChatModel, historyToolOffered
+      ? { ...mainChatOptions, tools: [], tool_choice: "none" }
+      : mainChatOptions)
     mainChatLlmCalls.push({
       request_purpose: "normal_chat_web_search",
       model: selectedChatModel,
@@ -4013,6 +4058,7 @@ console.log("======================================\n")
       cid,
       {
         ...(attachments.length ? { attachments } : {}),
+        ...(crossWindowHistoryDerived ? { crossWindowHistoryDerived: true } : {}),
         replyToUserMessageId: userMessageId,
         ...(normalizedClientMessageId
           ? { replyToClientMessageId: normalizedClientMessageId }
@@ -4346,7 +4392,7 @@ console.log("======================================\n")
         user_message_created_at: userMessageCreatedAt,
         assistant_message_id: assistantMessageId,
         message,
-        reply,
+        reply: crossWindowHistoryDerived ? "" : reply,
         previous_active_context: activeConversationContext,
         previous_proactive_candidates: proactiveAttentionCandidates,
         conversation_id: cid,
@@ -4359,7 +4405,8 @@ console.log("======================================\n")
         ],
         contextual_assistant_message: (() => {
           const lastHistoryMessage = history[history.length - 1]
-          if (lastHistoryMessage?.role !== "assistant" || !lastHistoryMessage?.id) return null
+          if (lastHistoryMessage?.role !== "assistant" || !lastHistoryMessage?.id
+            || lastHistoryMessage.metadata?.crossWindowHistoryDerived === true) return null
           return {
             id: lastHistoryMessage.id,
             role: "assistant",
