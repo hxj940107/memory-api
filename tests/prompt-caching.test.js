@@ -122,12 +122,13 @@ import { MAIN_CHAT_FIXED_RULES } from "../lib/mainChatFixedRules.js"
 {
   const chat = fs.readFileSync("api/chat.js", "utf8")
   const fixedStart = chat.indexOf("const fixedPromptRules")
+  const fixedEnd = chat.indexOf("const memoryEmbeddingProvider", fixedStart)
   const dynamicStart = chat.indexOf("const systemDynamicRules")
   const cachedBuildStart = chat.indexOf("const cachedPromptMessages")
-  const fixedSource = chat.slice(fixedStart, dynamicStart)
+  const fixedSource = chat.slice(fixedStart, fixedEnd)
   const dynamicSource = chat.slice(dynamicStart, cachedBuildStart)
 
-  assert.ok(fixedStart >= 0 && dynamicStart > fixedStart && cachedBuildStart > dynamicStart)
+  assert.ok(fixedStart >= 0 && fixedEnd > fixedStart && cachedBuildStart > dynamicStart)
   assert.doesNotMatch(
     fixedSource,
     /environmentContext|imageUnderstandingContext|summaryMemory|dynamicMemory|stableMemory|diaryContext|webSearch/

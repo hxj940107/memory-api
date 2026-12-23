@@ -99,7 +99,9 @@ import {
   ensureCoreMemorySnapshot,
   fetchAvailableMemoriesByIds,
   readStoredCoreMemorySnapshot,
+  readSyncedOwnedCoreSnapshot,
 } from "../lib/coreMemorySnapshot.js"
+import { isPrivateCurrentMemoryEnabled, PRIVATE_CURRENT_MEMORY_REPLY_RULES } from "../lib/privateCurrentMemory.js"
 import {
   BP1_CACHE_KEEPALIVE_SOURCE_TYPE,
   BP1_CACHE_KEEPALIVE_TASK_TYPE,
@@ -1715,6 +1717,18 @@ async function initializeOwnedCoreMemorySnapshot({ conversationId, userId }) {
   return Array.isArray(data) ? data[0] : data
 }
 
+async function syncOwnedCoreMemorySnapshot({ conversationId, userId, refresh }) {
+  const { data, error } = await supabase.rpc("xiaoc_memory_sync_owned_core_snapshot", {
+    p_user_id: userId,
+    p_conversation_id: conversationId,
+    p_refresh: refresh,
+  })
+  if (error) throw new Error(`Owned Core snapshot sync failed: ${error.message}`)
+  const snapshot = readSyncedOwnedCoreSnapshot(Array.isArray(data) ? data[0] : data)
+  if (refresh && !snapshot) throw new Error("Owned Core snapshot sync returned no state")
+  return snapshot
+}
+
 async function initializeCoreMemorySnapshot(candidate) {
   const { data, error } = await supabase.rpc("initialize_core_memory_snapshot", {
     p_conversation_id: candidate.conversationId,
@@ -3140,6 +3154,10 @@ export default async function handler(req, res) {
     const memoryAuthorityMode = getMemoryAuthorityMode(process.env)
     const ownedFreshEmpty = isOwnedFreshEmptyMode(memoryAuthorityMode)
     const ownedAuthoritative = isOwnedAuthoritativeMode(memoryAuthorityMode)
+    const currentMemoryEnabled = isPrivateCurrentMemoryEnabled()
+    const fixedPromptRules = currentMemoryEnabled
+      ? `${MAIN_CHAT_FIXED_RULES}\n\n${PRIVATE_CURRENT_MEMORY_REPLY_RULES}`
+      : MAIN_CHAT_FIXED_RULES
     const memoryEmbeddingProvider = isXiaoCMemorySemanticRetrievalEnabled(process.env)
       ? createXiaoCMemoryEmbeddingProvider({ env: process.env })
       : null
@@ -3193,7 +3211,9 @@ export default async function handler(req, res) {
       if (!isBp1CacheKeepaliveEnabled()) {
         return res.status(200).json({ success: true, skipped: true, reason: "bp1_cache_keepalive_disabled" })
       }
-      const storedSnapshot = readStoredCoreMemorySnapshot(
+      const storedSnapshot = currentMemoryEnabled ? await syncOwnedCoreMemorySnapshot({
+        conversationId: cid, userId: user_id, refresh: false,
+      }) : readStoredCoreMemorySnapshot(
         await readCoreMemorySnapshot(cid),
         memoryAuthorityMode,
       )
@@ -3204,7 +3224,7 @@ export default async function handler(req, res) {
         persona: `\n${systemPrompt}\n`,
         relationshipContract: relationshipPrompt,
         coreMemorySnapshot: `【Identity｜人格层】\n\n${storedSnapshot.snapshot}`,
-        fixedRules: MAIN_CHAT_FIXED_RULES,
+        fixedRules: fixedPromptRules,
       })
       const keepalive = await callLLM(
         [stableMessage, buildBp1CacheKeepaliveSuffix()],
@@ -3403,7 +3423,9 @@ if (shouldUpdateSummaryAfterReply) {
 
 // 3. memory (NEW SMART)
 
-const coreMemorySnapshot = await ensureCoreMemorySnapshot({
+const coreMemorySnapshot = currentMemoryEnabled ? await syncOwnedCoreMemorySnapshot({
+  conversationId: cid, userId: user_id, refresh: true,
+}) : await ensureCoreMemorySnapshot({
   conversationId: cid,
   readSnapshot: readCoreMemorySnapshot,
   initializeSnapshot: initializeCoreMemorySnapshot,
@@ -3619,8 +3641,6 @@ console.log("CHAT MODEL:", selectedChatModel)
 const recentDeviceActivity = await deviceActivityRead
 const environmentContext = buildEnvironmentContext()
 const imageUnderstandingContext = buildImageUnderstandingContext(normalizedImageKinds)
-
-const fixedPromptRules = MAIN_CHAT_FIXED_RULES
 
 const systemDynamicRules = joinContextBlocks([
   imageUnderstandingContext,
