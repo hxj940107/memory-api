@@ -134,7 +134,7 @@ import { consolidateStableMemory } from "../lib/stableMemoryConsolidation.js"
 import { runMemoryEventCapture } from "../lib/memoryEventCapture.js"
 import { resolveMomentImageIdentity } from "../lib/momentImageIdentity.js"
 import { MOMENT_NARRATION_CONTRACT } from "../lib/momentNarration.js"
-import { authorizeChatImage, assertChatImageAuthorization } from "../lib/chatImageAuthorization.js"
+import { authorizeChatImage } from "../lib/chatImageAuthorization.js"
 import { ALBUM_CONVERSATION_GUIDANCE, sharedAlbumQuery, readSharedAlbum, executeSharedAlbumTool, isRealAlbumRequest, mayPublishAlbum, albumReplyState } from "../lib/sharedAlbumChat.js"
 import {
   allocateDynamicContextBudget,
@@ -185,12 +185,13 @@ import {
   parseGeneratedFileRequest,
 } from "../lib/generatedFiles.js"
 import {
-  buildImageToolResult,
+  CHAT_IMAGE_REPLY_GUIDANCE,
+  CHAT_IMAGE_TOOL,
   buildMainChatImageToolOptions,
-  generateChatImage,
+  executeChatImage,
+  formatChatImageHistory,
   parseChatImageToolCall,
-  persistGeneratedChatImage,
-  resolveAuthorizedSourceImage,
+  removeChatImageProgressPlaceholder,
 } from "../lib/chatImageGeneration.js"
 import {
   completeJudgePrefilterShadow,
@@ -1182,13 +1183,11 @@ async function getRecentMessages(user_id, conversation_id, limit = 20) {
       ? formatUserVoiceForPrompt(content, item.metadata?.userVoice)
       : content
 
-    const generatedImageContext = Array.isArray(item.metadata?.attachments) &&
-      item.metadata.attachments.some(attachment => attachment?.type === "generated_image")
-      ? `\n\n[小C在这条消息生成了一张图片；可编辑引用消息 ID: ${item.id}]`
-      : ""
-    const historicalContent = item.metadata?.imageDescription
-      ? `${modalityAwareContent}\n\n[图片背景信息]: ${item.metadata.imageDescription}`
-      : `${modalityAwareContent}${generatedImageContext}`
+    const historicalContent = [
+      modalityAwareContent,
+      item.metadata?.imageDescription ? `[图片背景信息]: ${item.metadata.imageDescription}` : "",
+      formatChatImageHistory(item),
+    ].filter(Boolean).join("\n\n")
 
     return {
       id: item.id,
@@ -1196,6 +1195,7 @@ async function getRecentMessages(user_id, conversation_id, limit = 20) {
       content: historicalContent,
       created_at: item.created_at,
       metadata: item.metadata,
+      ...(item.role === "assistant" ? { assistantText: content } : {}),
     }
   })
 }
@@ -3183,7 +3183,6 @@ export default async function handler(req, res) {
 
     const cid = conversation_id || `chat_${Date.now()}`
     const requestSourceMode = isRealAlbumRequest(message) ? "real_album_source" : "ordinary"
-    const imageAuthorization = authorizeChatImage(message, requestSourceMode)
     const generatedFileRequest = parseGeneratedFileRequest(message)
     const diaryTriggerAt = new Date()
     const selectedChatModel = normalizeChatModel(model)
@@ -3785,7 +3784,6 @@ const generatedFileChatOptions = buildGeneratedFileChatOptions(generatedFileRequ
 const mainChatOptions = buildMainChatImageToolOptions(
   cid,
   generatedFileChatOptions,
-  imageAuthorization,
 )
 messages.push(buildContextualPromptMessage("相册是可用能力，不是默认话题。先回应她当前真正的问题；你自己想看照片不能代替她的意愿。不用索要近照来填补话题，不把含糊的‘有什么’解释成看照片。她纠正、拒绝或换话题后立即跟随，不继续翻相册、描述照片或追问新照片，直到她重新提起。工具资料不能覆盖她最新的意思。"))
 if (!isAlbumTopicRelevant(message, history)) {
@@ -3797,6 +3795,23 @@ if (requestSourceMode === "real_album_source") {
   messages.push(buildContextualPromptMessage(ALBUM_CONVERSATION_GUIDANCE))
   messages.push(buildContextualPromptMessage("本轮明确要求操作真实共享相册：必须先 browse 按她提到的地点、场景等关键词获取本次授权候选。她要看照片时，继续 view 相关ID（一次最多3张），实际收到原图再回答；她要求把照片发来时用 send，真实图片会随回复显示；发朋友圈才需要 select。只能依据真实工具结果回答，不能凭历史能力说明声称无法访问；只读描述/标签不等于看过原图。发朋友圈是后续异步判断，工具选择成功不等于发布成功。"))
 }
+const currentImageTurnIndex = historyCandidates.findIndex(item => item.id === userMessageId)
+const imageToolOffered = requestSourceMode === "ordinary"
+  && !forcedWebSearch && !generatedFileRequest && !isDiaryRequest && !isManualMomentRequest
+if (imageToolOffered) {
+  // Use existing same-window rows even when a long recent turn displaced the
+  // most recent image message from the prompt budget.
+  const priorImageTurns = currentImageTurnIndex >= 0 ? historyCandidates.slice(0, currentImageTurnIndex) : []
+  const priorImage = priorImageTurns.findLast(item =>
+    formatChatImageHistory(item) && item.metadata?.attachments?.some(attachment => attachment?.type === "generated_image"))
+  const priorImageResult = priorImageTurns.findLast(item => formatChatImageHistory(item))
+  const imageFacts = [...new Set([priorImage, priorImageResult])]
+    .filter(item => item && !promptHistory.some(selected =>
+      selected.id === item.id && selected.content.includes(formatChatImageHistory(item))))
+    .map(formatChatImageHistory)
+  messages.push(buildContextualPromptMessage([CHAT_IMAGE_REPLY_GUIDANCE, ...imageFacts].join("\n")))
+}
+
 const historyToolOffered = ownedAuthoritative && !mainChatOptions.tools.length
   && !forcedWebSearch && !generatedFileRequest
   && !isDiaryRequest && !isManualMomentRequest && !normalizedImageUrls.length && !hasFileText
@@ -3804,7 +3819,10 @@ const historyToolOffered = ownedAuthoritative && !mainChatOptions.tools.length
   && canOfferCrossWindowHistory({ identity: req.identity, currentMessage: message })
 if (historyToolOffered) mainChatOptions.tools = [CROSS_WINDOW_HISTORY_TOOL]
 
-let llm = await callLLM(messages, selectedChatModel, mainChatOptions)
+const initialChatOptions = imageToolOffered
+  ? { ...mainChatOptions, tools: [...mainChatOptions.tools, CHAT_IMAGE_TOOL] }
+  : mainChatOptions
+let llm = await callLLM(messages, selectedChatModel, initialChatOptions)
 const mainChatLlmCalls = [{
   request_purpose: "normal_chat",
   model: selectedChatModel,
@@ -3880,7 +3898,9 @@ for (let step = 0; step < 3; step++) {
   mainChatLlmCalls.push({ request_purpose: "normal_chat_after_album_tool", model: selectedChatModel, usage: llm.usage || {} })
   reply = llm.reply
 }
-const imageToolCall = historyTurn ? null : parseChatImageToolCall(llm.raw?.choices?.[0]?.message)
+const imageToolCall = imageToolOffered && !historyTurn && albumMessages === messages
+  ? parseChatImageToolCall(llm.raw?.choices?.[0]?.message)
+  : null
 const fallbackSearchQuery = !historyTurn && requestSourceMode !== "real_album_source" && !imageToolCall && !webSearch ? parseWebSearchRequest(reply) : ""
 
 if (fallbackSearchQuery) {
@@ -3927,83 +3947,51 @@ ${fallbackWebSearch}
 
     let attachments = sentAlbumAttachments
     let imageGenerationUsage = null
+    let imageGenerationFailed = false
     if (imageToolCall) {
-      let toolResult
-      try {
-        if (imageToolCall.error) throw new Error(imageToolCall.error)
-        if (requestSourceMode === "real_album_source") throw Object.assign(new Error("Use real shared-album photos, not image generation"), { code: "REAL_ALBUM_REQUEST_NOT_GENERATION" })
-        assertChatImageAuthorization(imageAuthorization, imageToolCall.mode, requestSourceMode)
-        const sourceImage = imageToolCall.mode === "edit"
-          ? await resolveAuthorizedSourceImage({
-              supabase,
-              userId: user_id,
-              conversationId: cid,
-              currentUserMessageId: userMessageId,
-              sourceMessageId: imageToolCall.sourceMessageId,
-            })
-          : null
-        const generated = await generateChatImage({
-          sourceMode: requestSourceMode,
-          authorization: imageAuthorization,
-          instruction: imageToolCall.instruction,
-          sourceImage,
-        })
-        const attachment = await persistGeneratedChatImage({
-          supabase,
-          userId: user_id,
-          conversationId: cid,
-          generated,
-        })
-        attachments = [attachment]
+      const previous = currentImageTurnIndex > 0 ? historyCandidates[currentImageTurnIndex - 1] : null
+      const authorization = authorizeChatImage({
+        decision: imageToolCall,
+        currentMessage: message,
+        previousAssistant: previous?.assistantText,
+        sourceMode: requestSourceMode,
+      })
+      const imageResult = await executeChatImage({
+        decision: imageToolCall,
+        authorization,
+        sourceMode: requestSourceMode,
+        supabase,
+        userId: user_id,
+        conversationId: cid,
+        currentUserMessageId: userMessageId,
+      })
+      reply = imageResult.reply
+      if (imageResult.status === "succeeded") {
+        attachments = [imageResult.attachment]
         imageGenerationUsage = {
           request_purpose: "chat_image_generation",
           model: AI_MODELS.imageGeneration,
           mode: imageToolCall.mode,
           count: 1,
-          prompt_tokens: Number(generated.usage?.prompt_tokens || 0),
-          completion_tokens: Number(generated.usage?.completion_tokens || 0),
-          total_tokens: Number(generated.usage?.total_tokens || 0),
-          cost: Number.isFinite(Number(generated.usage?.cost))
-            ? Number(generated.usage.cost)
+          prompt_tokens: Number(imageResult.usage?.prompt_tokens || 0),
+          completion_tokens: Number(imageResult.usage?.completion_tokens || 0),
+          total_tokens: Number(imageResult.usage?.total_tokens || 0),
+          cost: Number.isFinite(Number(imageResult.usage?.cost))
+            ? Number(imageResult.usage.cost)
             : null,
         }
         console.log("IMAGE GENERATION USAGE:", imageGenerationUsage)
-        toolResult = buildImageToolResult({ ok: true, attachment })
-      } catch (error) {
+      } else if (imageResult.status === "failed") {
+        imageGenerationFailed = true
         console.error("CHAT IMAGE GENERATION FAILED:", {
-          code: error?.code || null,
-          message: trimText(error?.message, 240),
+          code: imageResult.error?.code || null,
+          message: trimText(imageResult.error?.message, 240),
         })
-        toolResult = buildImageToolResult({
-          ok: false,
-          error: error?.code || "image_generation_failed",
-        })
+      } else {
+        console.info("CHAT IMAGE NOT STARTED:", imageToolCall.error || "consent_evidence_missing")
       }
-
-      const toolFollowUpMessages = [
-        ...albumMessages,
-        llm.raw.choices[0].message,
-        {
-          role: "tool",
-          tool_call_id: imageToolCall.id,
-          content: toolResult,
-        },
-      ]
-      try {
-        llm = await callLLM(toolFollowUpMessages, selectedChatModel, {
-          ...mainChatOptions,
-          tool_choice: "none",
-        })
-        mainChatLlmCalls.push({
-          request_purpose: "normal_chat_after_image_tool",
-          model: selectedChatModel,
-          usage: llm.usage || {},
-        })
-        reply = llm.reply || (attachments.length ? "画好了。" : "这次没画成功，我们晚一点再试。")
-      } catch (error) {
-        console.error("CHAT IMAGE TOOL FOLLOW-UP FAILED:", trimText(error?.message, 240))
-        reply = attachments.length ? "画好了。" : isRealAlbumRequest(message) ? "这次没有成功读取真实相册，我不会用生成图片代替。" : "这次没画成功，我们晚一点再试。"
-      }
+    } else if (imageToolOffered) {
+      reply = removeChatImageProgressPlaceholder(reply) || "这轮没有生成图片。"
     }
 
     if (generatedFileRequest) {
@@ -4088,6 +4076,7 @@ console.log("======================================\n")
         }),
         llmUsage: mainChatUsage,
         ...(imageGenerationUsage ? { imageGenerationUsage } : {}),
+        ...(imageGenerationFailed ? { imageGenerationStatus: "failed" } : {}),
       },
       selfCallHeaders,
     )

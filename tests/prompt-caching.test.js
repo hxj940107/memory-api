@@ -153,7 +153,7 @@ import { MAIN_CHAT_FIXED_RULES } from "../lib/mainChatFixedRules.js"
     chat,
     /const generatedFileChatOptions = buildGeneratedFileChatOptions\(generatedFileRequest, cid\)/
   )
-  assert.match(chat, /callLLM\(messages, selectedChatModel, mainChatOptions\)/)
+  assert.match(chat, /callLLM\(messages, selectedChatModel, initialChatOptions\)/)
   assert.match(chat, /callLLM\(searchedMessages, selectedChatModel, historyToolOffered\s*\? \{ \.\.\.mainChatOptions, tools: \[\], tool_choice: "none" \}\s*: mainChatOptions\)/)
   assert.match(chat, /buildCachedPromptMessages\(\{/)
   assert.match(chat, /relationshipContract: relationshipPrompt/)

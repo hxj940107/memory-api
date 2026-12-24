@@ -10,6 +10,7 @@ import {
   canOfferCrossWindowHistory,
   recallOtherChats,
 } from "../lib/crossWindowHistory.js"
+import { CHAT_IMAGE_TOOL } from "../lib/chatImageGeneration.js"
 import { estimateTextTokens } from "../lib/dynamicContextBudget.js"
 import { selectMemoryEventWindow } from "../lib/memoryEventCapture.js"
 
@@ -81,6 +82,7 @@ function runChatToolBranch({ currentMessage, response, db, own = true, tools = [
   const model = []
   const ctx = {
     ownedAuthoritative: own, mainChatOptions: { tools: [...tools], tool_choice: "auto" },
+    imageToolOffered: !diary, CHAT_IMAGE_TOOL,
     forcedWebSearch: false, generatedFileRequest: null, isDiaryRequest: diary,
     isManualMomentRequest: false, normalizedImageUrls: [], hasFileText: false,
     req: { identity: requestIdentity }, user_id: owner, cid: conversationId,

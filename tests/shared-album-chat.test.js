@@ -42,7 +42,7 @@ test("real-photo routing and publish intent are distinct", () => {
 })
 test("chat integration preserves compatibility and verifies authorization before publication", () => {
   const code=readFileSync("api/chat.js","utf8")
-  assert.ok(code.includes('code: "REAL_ALBUM_REQUEST_NOT_GENERATION"'))
+  assert.match(code, /const imageToolOffered = requestSourceMode === "ordinary"/)
   assert.ok(code.includes('ALBUM_AUTHORIZATION_REVOKED'))
   assert.ok(code.includes('SELECTED_ALBUM_IMAGE_REJECTED'))
   assert.ok(code.includes('selectedChatAlbum && mayPublishAlbum(message)'))
