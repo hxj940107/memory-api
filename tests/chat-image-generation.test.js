@@ -18,6 +18,7 @@ import {
   persistGeneratedChatImage,
   resolveAuthorizedSourceImage,
   removeChatImageProgressPlaceholder,
+  selectChatImageReply,
 } from "../lib/chatImageGeneration.js"
 import { AI_ENDPOINTS, AI_MODELS, CHAT_IMAGE_POLICY } from "../lib/aiConfig.js"
 import { authorizeChatImage } from "../lib/chatImageAuthorization.js"
@@ -45,11 +46,11 @@ function fixtureAuthorization(currentMessage, mode = "generate") {
 test("Claude image tool parses a single decision; duplicate or mixed calls cannot execute", () => {
   const raw = toolMessage({
     mode: "generate", intent: "request", user_evidence: "Draw a lighthouse",
-    instruction: "A small lighthouse on a foggy coast",
+    instruction: "A small lighthouse on a foggy coast", success_caption: "灯是给你留的。",
   })
   assert.deepEqual(parseChatImageToolCall(raw), {
     mode: "generate", intent: "request", userEvidence: "Draw a lighthouse", proposalEvidence: undefined,
-    instruction: "A small lighthouse on a foggy coast", sourceMessageId: null,
+    instruction: "A small lighthouse on a foggy coast", successCaption: "灯是给你留的。", sourceMessageId: null,
   })
   const [call] = raw.tool_calls
   for (const extra of [call, { id: "album", function: { name: "shared_album" } }]) {
@@ -239,7 +240,7 @@ test("execution reports success only with an uploaded attachment and preserves i
   const upload = async () => { uploads += 1; return { error: null } }
   const authorization = fixtureAuthorization("画一只狐狸")
   const args = {
-    decision: { mode: "generate", instruction: "A fox in snow" },
+    decision: { mode: "generate", instruction: "A fox in snow", successCaption: "这只狐狸就送给你啦。" },
     sourceMode: "ordinary",
     supabase: { storage: { from: () => ({ upload }) } },
     userId: "user", conversationId: "fixture",
@@ -248,9 +249,13 @@ test("execution reports success only with an uploaded attachment and preserves i
       return { ok: true, json: async () => ({ data: [{ b64_json: "aGVsbG8=" }] }) }
     },
   }
-  assert.equal((await executeChatImage(args)).status, "not_started")
+  const blocked = await executeChatImage(args)
+  assert.equal(blocked.status, "not_started")
+  assert.equal(blocked.reply, undefined)
+  assert.equal(selectChatImageReply("给你发了这只狐狸。", blocked), "嗯，你接着说。")
   const result = await executeChatImage({ ...args, authorization })
   assert.equal(result.status, "succeeded")
+  assert.equal(selectChatImageReply("...", result), "这只狐狸就送给你啦。")
   assert.equal(result.attachment.type, "generated_image")
   assert.deepEqual(readChatImageEvent({
     role: "assistant", id: "prior", metadata: { attachments: [result.attachment] },
@@ -268,7 +273,7 @@ test("provider and upload failure deliver no attachment or success text", async 
   const providerSuccess = { ok: true, json: async () => ({ data: [{ b64_json: "aGVsbG8=" }] }) }
   for (const response of [providerSuccess, { ok: false, status: 502, json: async () => ({}) }]) {
     const result = await executeChatImage({
-      decision: { mode: "generate", instruction: "A fox in snow" },
+      decision: { mode: "generate", instruction: "A fox in snow", successCaption: "这只狐狸就送给你啦。" },
       sourceMode: "ordinary", authorization: fixtureAuthorization("画一只狐狸"),
       supabase: { storage: { from: () => ({ upload: async () => ({ error: new Error("upload error") }) }) } },
       userId: "user", conversationId: "fixture",
@@ -276,7 +281,7 @@ test("provider and upload failure deliver no attachment or success text", async 
     })
     assert.equal(result.status, "failed")
     assert.equal(result.attachment, undefined)
-    assert.match(result.reply, /没能/)
+    assert.equal(selectChatImageReply("图来了。", result), "这次没能把图发出来。")
   }
   assert.equal(readChatImageEvent({ role: "assistant", metadata: { imageGenerationStatus: "failed" } }).delivery, "no_attachment")
   assert.equal(readChatImageEvent({ role: "assistant", content: "图发了", metadata: {} }), null)
@@ -336,4 +341,14 @@ test("the next Claude request carries committed image facts even when tool use a
     assert.doesNotMatch(JSON.stringify(body), /image_url|private\/path|display_url/)
     assert.equal(body.messages[insertAt + 1].content, "刚才那张呢？")
   }
+})
+
+
+test("ordinary image discussion keeps visible chat text and does not report internal execution status", () => {
+  const commentReply = "可能是表情太认真了，你觉得哪儿最显成熟？"
+  assert.equal(selectChatImageReply(commentReply), commentReply)
+  assert.equal(selectChatImageReply("我也觉得。\n[正在生成]"), "我也觉得。")
+  assert.equal(selectChatImageReply("[正在生成]"), "嗯，你接着说。")
+  const askResultReply = "刚才那张已经附在上一条消息里了。"
+  assert.equal(selectChatImageReply(askResultReply), askResultReply)
 })

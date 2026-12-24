@@ -191,7 +191,7 @@ import {
   executeChatImage,
   insertChatImageRequestContext,
   parseChatImageToolCall,
-  removeChatImageProgressPlaceholder,
+  selectChatImageReply,
 } from "../lib/chatImageGeneration.js"
 import {
   completeJudgePrefilterShadow,
@@ -3961,7 +3961,7 @@ ${fallbackWebSearch}
         conversationId: cid,
         currentUserMessageId: userMessageId,
       })
-      reply = imageResult.reply
+      reply = selectChatImageReply(reply, imageResult)
       chatImageExecution = { status: imageResult.status, mode: imageToolCall.mode }
       if (imageResult.status === "succeeded") {
         attachments = [imageResult.attachment]
@@ -3989,7 +3989,7 @@ ${fallbackWebSearch}
         console.info("CHAT IMAGE NOT STARTED:", imageToolCall.error || "consent_evidence_missing")
       }
     } else if (imageToolOffered) {
-      reply = removeChatImageProgressPlaceholder(reply) || "这轮没有生成图片。"
+      reply = selectChatImageReply(reply)
     }
 
     if (generatedFileRequest) {
