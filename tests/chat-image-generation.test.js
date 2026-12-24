@@ -252,7 +252,7 @@ test("execution reports success only with an uploaded attachment and preserves i
   const blocked = await executeChatImage(args)
   assert.equal(blocked.status, "not_started")
   assert.equal(blocked.reply, undefined)
-  assert.equal(selectChatImageReply("给你发了这只狐狸。", blocked), "嗯，你接着说。")
+  assert.equal(selectChatImageReply("给你发了这只狐狸。", blocked), "刚才那句我没接好。")
   const result = await executeChatImage({ ...args, authorization })
   assert.equal(result.status, "succeeded")
   assert.equal(selectChatImageReply("...", result), "这只狐狸就送给你啦。")
@@ -348,7 +348,47 @@ test("ordinary image discussion keeps visible chat text and does not report inte
   const commentReply = "可能是表情太认真了，你觉得哪儿最显成熟？"
   assert.equal(selectChatImageReply(commentReply), commentReply)
   assert.equal(selectChatImageReply("我也觉得。\n[正在生成]"), "我也觉得。")
-  assert.equal(selectChatImageReply("[正在生成]"), "嗯，你接着说。")
+  assert.equal(selectChatImageReply("[正在生成]"), "刚才那句我没接好。")
   const askResultReply = "刚才那张已经附在上一条消息里了。"
   assert.equal(selectChatImageReply(askResultReply), askResultReply)
+})
+
+
+test("two rejected image calls use the same completion's conversational answer and never call the image provider", async () => {
+  const turns = [
+    { text: "你怎么把自己画这么成熟", reply: "可能我把自己想得太严肃了，你说得还真有点准。" },
+    { text: "哈？", reply: "我是说我把那张画的神情想得太认真了，跟年龄倒没什么关系。" },
+  ]
+  assert.ok(CHAT_IMAGE_TOOL.function.parameters.required.includes("reply_without_image"))
+  for (const { text, reply } of turns) {
+    const decision = parseChatImageToolCall(toolMessage({
+      mode: "generate",
+      intent: "confirmation",
+      user_evidence: text,
+      proposal_evidence: "我能重新画一张。",
+      instruction: "Fictional portrait",
+      success_caption: "给你画了个年轻点的版本。",
+      reply_without_image: reply,
+    }))
+    const authorization = authorizeChatImage({
+      decision,
+      currentMessage: text,
+      previousAssistant: "刚才那张画太严肃了。",
+      sourceMode: "ordinary",
+    })
+    const result = await executeChatImage({
+      decision, authorization, sourceMode: "ordinary",
+      fetchImpl: () => assert.fail("rejected image request reached the provider"),
+    })
+    assert.equal(result.status, "not_started")
+    assert.equal(result.attachment, undefined)
+    assert.equal(selectChatImageReply("画好啦。", result), reply)
+  }
+})
+
+test("incomplete image arguments can still carry a standalone conversational reply", async () => {
+  const reply = "我应该把表情画得放松一点。"
+  const decision = parseChatImageToolCall(toolMessage({ reply_without_image: reply }))
+  assert.equal(decision.error, "invalid_tool_arguments")
+  assert.equal(selectChatImageReply("...", await executeChatImage({ decision, authorization: null })), reply)
 })
