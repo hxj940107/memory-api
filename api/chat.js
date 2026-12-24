@@ -185,11 +185,11 @@ import {
   parseGeneratedFileRequest,
 } from "../lib/generatedFiles.js"
 import {
-  CHAT_IMAGE_REPLY_GUIDANCE,
   CHAT_IMAGE_TOOL,
+  buildChatImageRequestContext,
   buildMainChatImageToolOptions,
   executeChatImage,
-  formatChatImageHistory,
+  insertChatImageRequestContext,
   parseChatImageToolCall,
   removeChatImageProgressPlaceholder,
 } from "../lib/chatImageGeneration.js"
@@ -1186,7 +1186,6 @@ async function getRecentMessages(user_id, conversation_id, limit = 20) {
     const historicalContent = [
       modalityAwareContent,
       item.metadata?.imageDescription ? `[图片背景信息]: ${item.metadata.imageDescription}` : "",
-      formatChatImageHistory(item),
     ].filter(Boolean).join("\n\n")
 
     return {
@@ -3016,6 +3015,8 @@ async function searchWeb(query, { automatic = false } = {}) {
 // Call LLM
 // --------------------
 async function callLLM(messages, model = AI_MODELS.chat, options = {}) {
+  const { chatImageContext, ...requestOptions } = options
+  const requestMessages = insertChatImageRequestContext(messages, chatImageContext, requestOptions)
   const res = await fetch(
     AI_ENDPOINTS.openRouterChatCompletions,
     {
@@ -3026,8 +3027,8 @@ async function callLLM(messages, model = AI_MODELS.chat, options = {}) {
       },
       body: JSON.stringify(buildClaudeRequest({
         model,
-        messages,
-        ...options
+        messages: requestMessages,
+        ...requestOptions
       }))
     }
   )
@@ -3798,18 +3799,13 @@ if (requestSourceMode === "real_album_source") {
 const currentImageTurnIndex = historyCandidates.findIndex(item => item.id === userMessageId)
 const imageToolOffered = requestSourceMode === "ordinary"
   && !forcedWebSearch && !generatedFileRequest && !isDiaryRequest && !isManualMomentRequest
-if (imageToolOffered) {
-  // Use existing same-window rows even when a long recent turn displaced the
-  // most recent image message from the prompt budget.
-  const priorImageTurns = currentImageTurnIndex >= 0 ? historyCandidates.slice(0, currentImageTurnIndex) : []
-  const priorImage = priorImageTurns.findLast(item =>
-    formatChatImageHistory(item) && item.metadata?.attachments?.some(attachment => attachment?.type === "generated_image"))
-  const priorImageResult = priorImageTurns.findLast(item => formatChatImageHistory(item))
-  const imageFacts = [...new Set([priorImage, priorImageResult])]
-    .filter(item => item && !promptHistory.some(selected =>
-      selected.id === item.id && selected.content.includes(formatChatImageHistory(item))))
-    .map(formatChatImageHistory)
-  messages.push(buildContextualPromptMessage([CHAT_IMAGE_REPLY_GUIDANCE, ...imageFacts].join("\n")))
+mainChatOptions.chatImageContext = {
+  insertAt: cachedPromptMessages.length,
+  ...buildChatImageRequestContext({
+    history: historyCandidates,
+    currentIndex: currentImageTurnIndex,
+    promptHistory,
+  }),
 }
 
 const historyToolOffered = ownedAuthoritative && !mainChatOptions.tools.length
@@ -3947,7 +3943,7 @@ ${fallbackWebSearch}
 
     let attachments = sentAlbumAttachments
     let imageGenerationUsage = null
-    let imageGenerationFailed = false
+    let chatImageExecution = null
     if (imageToolCall) {
       const previous = currentImageTurnIndex > 0 ? historyCandidates[currentImageTurnIndex - 1] : null
       const authorization = authorizeChatImage({
@@ -3966,8 +3962,10 @@ ${fallbackWebSearch}
         currentUserMessageId: userMessageId,
       })
       reply = imageResult.reply
+      chatImageExecution = { status: imageResult.status, mode: imageToolCall.mode }
       if (imageResult.status === "succeeded") {
         attachments = [imageResult.attachment]
+        chatImageExecution.attachment_id = imageResult.attachment.id
         imageGenerationUsage = {
           request_purpose: "chat_image_generation",
           model: AI_MODELS.imageGeneration,
@@ -3982,7 +3980,7 @@ ${fallbackWebSearch}
         }
         console.log("IMAGE GENERATION USAGE:", imageGenerationUsage)
       } else if (imageResult.status === "failed") {
-        imageGenerationFailed = true
+        chatImageExecution.stage = imageResult.stage
         console.error("CHAT IMAGE GENERATION FAILED:", {
           code: imageResult.error?.code || null,
           message: trimText(imageResult.error?.message, 240),
@@ -4076,7 +4074,7 @@ console.log("======================================\n")
         }),
         llmUsage: mainChatUsage,
         ...(imageGenerationUsage ? { imageGenerationUsage } : {}),
-        ...(imageGenerationFailed ? { imageGenerationStatus: "failed" } : {}),
+        ...(chatImageExecution ? { chatImageExecution } : {}),
       },
       selfCallHeaders,
     )

@@ -1,13 +1,18 @@
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import test from "node:test"
+import vm from "node:vm"
+import { buildClaudeRequest } from "../lib/claudeRequest.js"
+import { buildCachedPromptMessages } from "../lib/promptCaching.js"
 
 import {
   CHAT_IMAGE_TOOL,
+  buildChatImageRequestContext,
   buildImageProviderRequest,
   buildMainChatImageToolOptions,
   executeChatImage,
-  formatChatImageHistory,
+  insertChatImageRequestContext,
+  readChatImageEvent,
   generateChatImage,
   parseChatImageToolCall,
   persistGeneratedChatImage,
@@ -247,9 +252,12 @@ test("execution reports success only with an uploaded attachment and preserves i
   const result = await executeChatImage({ ...args, authorization })
   assert.equal(result.status, "succeeded")
   assert.equal(result.attachment.type, "generated_image")
-  assert.match(formatChatImageHistory({
+  assert.deepEqual(readChatImageEvent({
     role: "assistant", id: "prior", metadata: { attachments: [result.attachment] },
-  }), /已随这条消息发送图片附件.*prior/)
+  }), {
+    message_id: "prior", execution: "succeeded", delivery: "attached_to_chat_message",
+    attachment: { id: result.attachment.id, type: "generated_image", mime_type: "image/png" },
+  })
 
   assert.equal((await executeChatImage({ ...args, authorization })).status, "failed")
   assert.equal(requests, 1)
@@ -270,8 +278,62 @@ test("provider and upload failure deliver no attachment or success text", async 
     assert.equal(result.attachment, undefined)
     assert.match(result.reply, /没能/)
   }
-  assert.match(formatChatImageHistory({ role: "assistant", metadata: { imageGenerationStatus: "failed" } }), /没有发出/)
-  assert.equal(formatChatImageHistory({ role: "assistant", content: "图发了", metadata: {} }), "")
+  assert.equal(readChatImageEvent({ role: "assistant", metadata: { imageGenerationStatus: "failed" } }).delivery, "no_attachment")
+  assert.equal(readChatImageEvent({ role: "assistant", content: "图发了", metadata: {} }), null)
   assert.equal(removeChatImageProgressPlaceholder("[正在生成]"), "")
   assert.equal(removeChatImageProgressPlaceholder("我在。"), "我在。")
+})
+
+test("the next Claude request carries committed image facts even when tool use and recent text are absent", async () => {
+  const attachment = { id: "image-1", type: "generated_image", mime_type: "image/png", storage_path: "private/path" }
+  const history = [
+    { id: "sent", role: "assistant", content: "reply", metadata: { attachments: [attachment],
+      chatImageExecution: { status: "succeeded", attachment_id: "image-1" } } },
+    { id: "failed", role: "assistant", content: "reply", metadata: {
+      chatImageExecution: { status: "failed", stage: "storage" },
+    } },
+    { id: "fake", role: "assistant", content: "[正在生成] 我已经画好了。", metadata: {} },
+    { id: "incomplete", role: "assistant", metadata: { chatImageExecution: { status: "succeeded" } } },
+    { id: "current", role: "user", content: "刚才那张呢？" },
+    { id: "future", role: "assistant", metadata: { attachments: [attachment] } },
+  ]
+  const promptHistory = history.slice(1, 3)
+  const messages = buildCachedPromptMessages({ persona: "fixture", history: promptHistory })
+  const insertAt = messages.length
+  messages.push({ role: "user", content: history[4].content })
+  const chatImageContext = { insertAt, ...buildChatImageRequestContext({ history, currentIndex: 4, promptHistory }) }
+
+  const chat = fs.readFileSync(new URL("../api/chat.js", import.meta.url), "utf8")
+  const start = chat.indexOf("async function callLLM(")
+  const end = chat.indexOf("\n}", start) + 2
+  let body
+  const callLLM = vm.runInNewContext(`(${chat.slice(start, end)})`, {
+    AI_ENDPOINTS, AI_MODELS, buildClaudeRequest, insertChatImageRequestContext, process: { env: {} },
+    normalizeAssistantOutput: message => message?.content,
+    fetch: async (_url, request) => {
+      body = JSON.parse(request.body)
+      return { ok: true, json: async () => ({ choices: [{ message: { content: "fixture" } }] }) }
+    },
+  })
+  for (const [tools, tool_choice, enabled] of [
+    [[CHAT_IMAGE_TOOL], "auto", true],
+    [[CHAT_IMAGE_TOOL], "none", false],
+    [[], "auto", false],
+    [[CHAT_IMAGE_TOOL], { type: "function", function: { name: "shared_album" } }, false],
+  ]) {
+    await callLLM(messages, AI_MODELS.chat, { chatImageContext, tools, tool_choice })
+    assert.equal(body.chatImageContext, undefined)
+    const context = body.messages[insertAt].content
+    const facts = JSON.parse(context.split("\n").find(line => line.startsWith('{"capability"')))
+    assert.equal(facts.capability, "configured")
+    assert.equal(facts.historical_image_pixels_supplied, false)
+    assert.equal(facts.can_call_image_tool_this_request, enabled)
+    assert.deepEqual(facts.same_chat_image_events, [
+      { message_id: "sent", execution: "succeeded", delivery: "attached_to_chat_message",
+        attachment: { id: "image-1", type: "generated_image", mime_type: "image/png" } },
+      { message_id: "failed", execution: "failed", failure_stage: "storage", delivery: "no_attachment" },
+    ])
+    assert.doesNotMatch(JSON.stringify(body), /image_url|private\/path|display_url/)
+    assert.equal(body.messages[insertAt + 1].content, "刚才那张呢？")
+  }
 })
