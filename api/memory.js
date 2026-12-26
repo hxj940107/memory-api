@@ -1,3 +1,4 @@
+import { commitSharedWorkingContext, mergeMessageMetadata } from "../lib/conversationPersistence.js"
 import { isMomentSourceGrounded, isMomentImageGrounded } from "../lib/momentNarration.js"
 import { generateAssociationCues } from "../lib/memoryAssociationShadow.js"
 import { normalizeMomentCandidateForPublish } from "../lib/momentEventTime.js"
@@ -3313,23 +3314,14 @@ async function saveProactiveMessage({ user_id, conversation_id, content, task, m
     }
   }
 
-  const { data: storedMessage } = await supabase
-    .from("messages")
-    .select("metadata")
-    .eq("id", message.id)
-    .maybeSingle()
-  await supabase
-    .from("messages")
-    .update({
-      metadata: {
-        ...(storedMessage?.metadata || {}),
-        pushNotification: {
-          ...pushDiagnostics,
-          evaluated_at: new Date().toISOString(),
-        },
-      },
+  try {
+    await mergeMessageMetadata(supabase, {
+      userId: user_id, conversationId: conversation_id, messageId: message.id, role: "assistant",
+      patch: { pushNotification: { ...pushDiagnostics, evaluated_at: new Date().toISOString() } },
     })
-    .eq("id", message.id)
+  } catch (error) {
+    console.error("proactive push diagnostics save failed", error?.code || error?.message)
+  }
 
   console.log("PROACTIVE PUSH NOTIFICATION:", {
     message_id: message.id,
@@ -3706,38 +3698,25 @@ async function finalizeProactiveAttentionMessageMetadata({
   diagnostics,
   sentAt,
 }) {
-  let existingMetadata = message.metadata
-  if (!existingMetadata) {
-    const { data, error: loadError } = await supabase
-      .from("messages")
-      .select("metadata")
-      .eq("id", message.id)
-      .eq("user_id", task.user_id)
-      .maybeSingle()
-    if (loadError) throw loadError
-    existingMetadata = data?.metadata || {}
-  }
-  const metadata = {
-    ...existingMetadata,
-    proactive: true,
-    proactiveType: PROACTIVE_ATTENTION_WAKEUP_TASK_TYPE,
-    proactiveTaskId: task.id,
-    proactiveAttentionEventId: task.source_id,
-    proactiveAttentionSend: diagnostics,
-    proactiveAttentionCandidates: candidateSnapshotAfterProactiveSend({
-      candidates: latest.candidates,
-      eventId: task.source_id,
-      messageId: message.id,
-      taskId: task.id,
-      sentAt,
-    }),
-  }
-  const { error } = await supabase
-    .from("messages")
-    .update({ metadata })
-    .eq("id", message.id)
-    .eq("user_id", task.user_id)
-  if (error) throw error
+  await mergeMessageMetadata(supabase, {
+    userId: task.user_id, conversationId: message.conversation_id || task.conversation_id,
+    messageId: message.id, role: "assistant",
+    patch: {
+      proactive: true,
+      proactiveType: PROACTIVE_ATTENTION_WAKEUP_TASK_TYPE,
+      proactiveTaskId: task.id,
+      proactiveAttentionEventId: task.source_id,
+      proactiveAttentionSend: diagnostics,
+      proactiveAttentionCandidates: candidateSnapshotAfterProactiveSend({
+        candidates: latest.candidates,
+        eventId: task.source_id,
+        messageId: message.id,
+        taskId: task.id,
+        sentAt,
+      }),
+    },
+  })
+
 }
 
 async function generateProactiveAttentionMessage(intent, now) {
@@ -5559,12 +5538,10 @@ async function flushSharedContextForConversation({ userId, conversationId, share
   if (!workingContext) {
     return { triggered: true, reason: "parse_failed", llmCalled: true }
   }
-  const { error: updateError } = await supabase
-    .from("shared_contexts")
-    .update({ working_context: workingContext, updated_at: new Date().toISOString() })
-    .eq("id", sharedContext.id)
-    .eq("user_id", userId)
-  if (updateError) throw updateError
+  const committed = await commitSharedWorkingContext(supabase, {
+    userId, conversationId, sharedContext, workingContext,
+  })
+  if (!committed) return { triggered: true, reason: "shared_context_advanced", llmCalled: true }
   return {
     triggered: true,
     reason: trigger.reason,

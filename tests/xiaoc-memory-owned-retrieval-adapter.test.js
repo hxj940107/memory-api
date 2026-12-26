@@ -65,7 +65,7 @@ test("only native verified and explicitly eligible legacy rows become prompt-rea
     repository: repository(rows), userId: "user", query: "蓝色石头", retrievalTime: NOW,
     context: {}, maxChars: 1000,
   })
-  assert.deepEqual(result.promptReadyCandidates.map(item => item.memoryId), ["active", "irrelevant"])
+  assert.deepEqual(result.promptReadyCandidates.map(item => item.memoryId), ["active", "legacy-approved", "irrelevant"])
   const legacyOnly = await retrieveOwnedMemoryPromptCandidatesShadow({
     repository: repository(rows.filter(item => item.id.startsWith("legacy"))),
     userId: "user", query: "蓝色玻璃石头", retrievalTime: NOW, context: {}, maxChars: 1000,

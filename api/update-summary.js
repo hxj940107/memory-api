@@ -1,3 +1,4 @@
+import { commitConversationSummary } from "../lib/conversationPersistence.js";
 import { createClient } from "@supabase/supabase-js";
 import { buildClaudeRequest } from "../lib/claudeRequest.js";
 import { randomUUID } from "node:crypto";
@@ -217,7 +218,7 @@ export default async function handler(req, res) {
 
     let query = supabase
       .from("messages")
-      .select("id,role,content,created_at")
+      .select("id,role,content,created_at,crossWindowHistoryDerived:metadata->crossWindowHistoryDerived")
       .eq("conversation_id", conversation_id)
       .eq("user_id", user_id)
       .order("created_at", { ascending: true })
@@ -240,6 +241,7 @@ export default async function handler(req, res) {
     const sanitizedMessages = messages.map(message => ({
       ...message,
       content: normalizeAssistantOutput(message),
+      metadata: { crossWindowHistoryDerived: message.crossWindowHistoryDerived },
     }))
     const { data: latestMessages, error: latestError } = await supabase
       .from("messages")
@@ -300,8 +302,8 @@ export default async function handler(req, res) {
       return res.status(500).json({ error: checkpointError.message })
     }
     if (
-      checkpointRow?.last_summarized_at !== (summaryRow?.last_summarized_at || null)
-      || checkpointRow?.updated_at !== (summaryRow?.updated_at || null)
+      (checkpointRow?.last_summarized_at ?? null) !== (summaryRow?.last_summarized_at ?? null)
+      || (checkpointRow?.updated_at ?? null) !== (summaryRow?.updated_at ?? null)
     ) {
       console.log("SUMMARY STALE REQUEST SKIPPED:", {
         conversationId: conversation_id,
@@ -365,19 +367,13 @@ export default async function handler(req, res) {
 
     const summary = summarySegments.map(item => item.content).join("\n\n")
     const latestTime = nextSegment.covered_until
-    const saveResult = await supabase
-      .from("conversation_summary")
-      .upsert(
-        {
-          conversation_id,
-          summary,
-          summary_segments: summarySegments,
-          updated_at: now,
-          last_summarized_at: latestTime,
-        },
-        { onConflict: "conversation_id" }
-      )
-    if (saveResult.error) throw new Error(saveResult.error.message)
+    const committed = await commitConversationSummary(supabase, {
+      userId: user_id, conversationId: conversation_id, previous: summaryRow,
+      summary, segments: summarySegments, checkpoint: latestTime,
+    })
+    if (!committed) {
+      return res.status(202).json({ success: true, deferred: true, reason: "summary_checkpoint_advanced" })
+    }
 
     return res.status(200).json({
       success: true,

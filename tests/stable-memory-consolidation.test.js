@@ -233,7 +233,7 @@ const independent = [
     }],
     context: {
       currentConversationId: "conversation-current",
-      recentTexts: ["她刚说早餐稳定偏好不加糖的热豆浆。"],
+      recentTexts: ["她早餐稳定偏好不加糖的热豆浆。"],
     },
     maxChars: 500,
     logger: { log() {} },

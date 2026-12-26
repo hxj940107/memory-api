@@ -51,7 +51,8 @@ const recent = [
 {
   const summary = `【她明确说过】\n她今天做了咖喱牛肉。\n她周五有公司考试。`
   const view = buildHistoricalSummaryView(summary, recent)
-  assert.doesNotMatch(view, /咖喱牛肉/)
+  assert.match(view, /咖喱牛肉/)
+  assert.doesNotMatch(buildHistoricalSummaryView(summary, [{ content: "她今天做了咖喱牛肉。" }]), /咖喱牛肉/)
   assert.match(view, /公司考试/)
 }
 

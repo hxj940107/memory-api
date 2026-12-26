@@ -1,3 +1,5 @@
+import { commitConversationSummary } from "../lib/conversationPersistence.js";
+import { APP_USER } from "../lib/aiConfig.js";
 import { createClient } from "@supabase/supabase-js";
 import { requireRequestIdentity } from "../lib/requestIdentity.js";
 
@@ -21,20 +23,12 @@ export default async function handler(req, res) {
     }
 
     if (req.method === "DELETE") {
-      const { error } = await supabase
-        .from("conversation_summary")
-        .update({
-          summary: null,
-          last_summarized_at: null,
-          updated_at: new Date().toISOString()
-        })
-        .eq("conversation_id", conversation_id);
-
-      if (error) {
-        return res.status(500).json({
-          error: error.message
-        });
-      }
+      const committed = await commitConversationSummary(supabase, {
+        userId: req.body.user_id ?? APP_USER.defaultUserId,
+        conversationId: conversation_id,
+        reset: true,
+      })
+      if (!committed) return res.status(404).json({ error: "Conversation not found" });
 
       return res.status(200).json({
         success: true

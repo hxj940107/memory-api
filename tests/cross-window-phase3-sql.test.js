@@ -1,9 +1,12 @@
 import assert from "node:assert/strict"
 import { existsSync, readFileSync } from "node:fs"
 import test from "node:test"
+import { pathToFileURL } from "node:url"
 import { readSyncedOwnedCoreSnapshot } from "../lib/coreMemorySnapshot.js"
 
-const engine = new URL("../pglite/index.js", import.meta.url)
+const engine = process.env.XIAOC_TEST_PGLITE_DIR
+  ? pathToFileURL(`${process.env.XIAOC_TEST_PGLITE_DIR}/index.js`)
+  : new URL("../pglite/index.js", import.meta.url)
 const migrations = [
   "supabase_xiaoc_memory_engine_foundation.sql",
   "supabase_xiaoc_memory_capture_question_contract.sql",
@@ -12,20 +15,23 @@ const migrations = [
   "supabase_xiaoc_memory_library_management.sql",
   "supabase_xiaoc_memory_library_lifecycle.sql",
   "supabase_xiaoc_cross_window_phase3.sql",
+  "supabase_shared_contexts.sql",
+  "supabase_xiaoc_dialogue_consistency.sql",
 ]
 
 test("synthetic PostgreSQL schema exercises live Core and ordered preference commits",
   { skip: !existsSync(engine) && "run the isolated suite with an offline PGlite distribution" }, async t => {
   const { PGlite } = await import(engine)
-  const { pgcrypto } = await import("../pglite/contrib/pgcrypto.js")
-  const { uuid_ossp } = await import("../pglite/contrib/uuid_ossp.js")
+  const { pgcrypto } = await import(new URL("contrib/pgcrypto.js", engine))
+  const { uuid_ossp } = await import(new URL("contrib/uuid_ossp.js", engine))
   const db = await PGlite.create({ extensions: { pgcrypto, "uuid-ossp": uuid_ossp } })
   t.after(() => db.close())
   await db.exec(`
     create role anon; create role authenticated; create role service_role;
-    create table messages (id uuid primary key, user_id text, conversation_id text, role text, content text, created_at timestamptz);
+    create table messages (id uuid primary key, user_id text, conversation_id text, role text, content text, created_at timestamptz, metadata jsonb);
     create table conversations (conversation_id text primary key, user_id text);
-    create table conversation_summary (conversation_id text primary key, summary text);
+    create table conversation_summary (conversation_id text primary key, summary text, updated_at timestamptz,
+      last_summarized_at timestamptz, summary_segments jsonb not null default '[]');
     insert into conversations values ('A','user'),('B','user'),('C','user'),('foreign','other');
     create schema extensions;
     create domain extensions.vector as text;
@@ -41,7 +47,7 @@ test("synthetic PostgreSQL schema exercises live Core and ordered preference com
   const base = Date.now() - 86400000
   async function add(conv, quote, offset) {
     const id = `93890000-0000-4000-8000-${String(++sequence).padStart(12, "0")}`
-    await db.query("insert into messages values ($1,'user',$2,'user',$3,$4)", [id, conv, quote, new Date(base + offset).toISOString()])
+    await db.query("insert into messages (id,user_id,conversation_id,role,content,created_at) values ($1,'user',$2,'user',$3,$4)", [id, conv, quote, new Date(base + offset).toISOString()])
     return { id, conv, quote }
   }
   const sources = m => JSON.stringify([{
@@ -60,6 +66,9 @@ test("synthetic PostgreSQL schema exercises live Core and ordered preference com
   const pin = (id, active, key) => query(
     "select xiaoc_memory_set_pin('user',$1,$2,0,'fixture',$3)", [id, active, key],
   )
+  const readAddress = async conv => (await query(
+    "select xiaoc_read_chat_memory_state('user',$1) as state", [conv],
+  )).state.address
   const sync = async (conv, refresh = true) => readSyncedOwnedCoreSnapshot(await query(
     "select * from xiaoc_memory_sync_owned_core_snapshot('user',$1,$2)", [conv, refresh],
   ))
@@ -119,7 +128,12 @@ test("synthetic PostgreSQL schema exercises live Core and ordered preference com
     assert.equal(await apply(delayed, "她希望我叫她火星。", {
       slot: "address_user", target_id: previousEdition, catalog_version: (await catalog()).version,
     }), null)
-    for (const conv of ["A", "B", "C"]) assert.equal((await sync(conv)).snapshot, "她希望我叫她银河。")
+    for (const conv of ["A", "B", "C"]) {
+      assert.equal((await sync(conv)).snapshot, "她希望我叫她银河。")
+      assert.deepEqual((await readAddress(conv)).address_user, {
+        state: "active", id: effective, content: "她希望我叫她银河。",
+      })
+    }
   })
 
   await t.test("unpin returns a stable empty Core without deactivating the preference, then delete excludes it", async () => {
@@ -127,6 +141,7 @@ test("synthetic PostgreSQL schema exercises live Core and ordered preference com
     for (const conv of ["A", "B", "C"]) {
       const empty = await sync(conv)
       assert.equal(empty.snapshot, "")
+      assert.equal((await readAddress(conv)).address_user.content, "她希望我叫她银河。")
       assert.deepEqual((await sync(conv)).createdAt, empty.createdAt)
     }
     assert.ok((await catalog()).items.some(item => item.id === effective), "unpin preserves normal eligibility")
@@ -138,7 +153,10 @@ test("synthetic PostgreSQL schema exercises live Core and ordered preference com
       slot: "address_user", target_id: effective, catalog_version: (await catalog()).version,
     }), null)
     assert.ok(!(await catalog()).items.some(item => item.id === effective))
-    for (const conv of ["A", "B", "C"]) assert.equal((await sync(conv)).snapshot, "")
+    for (const conv of ["A", "B", "C"]) {
+      assert.equal((await sync(conv)).snapshot, "")
+      assert.deepEqual((await readAddress(conv)).address_user, { state: "inactive" })
+    }
   })
 
   await t.test("an untargeted candidate from a stale catalog cannot create conflicting preference", async () => {
@@ -151,5 +169,68 @@ test("synthetic PostgreSQL schema exercises live Core and ordered preference com
     await assert.rejects(sync("foreign"), /OWNED_CORE_CONVERSATION_NOT_FOUND/)
     assert.equal((await query(`select has_function_privilege('authenticated',
       'xiaoc_memory_capture_current_preference(text,text,uuid,uuid,jsonb,text,text,jsonb,text,jsonb)','execute') as allowed`)).allowed, false)
+  })
+
+  await t.test("summary CAS rejects same-version and post-reset late writes without changing Core", async () => {
+    const getSummary = () => query("select summary, updated_at::text, last_summarized_at::text from conversation_summary where conversation_id = 'A'")
+    const commit = async (previous, text, checkpoint, reset = false) => (await query(
+      "select xiaoc_commit_conversation_summary('user','A',$1,$2,$3,'[]',$4,$5) as committed",
+      [previous?.updated_at ?? null, previous?.last_summarized_at ?? null, text, checkpoint, reset],
+    )).committed
+    const initial = await getSummary()
+    const checkpoint = "2026-01-02T00:00:00Z"
+    const coreBefore = await sync("A")
+    const attempts = await Promise.all([commit(initial, "先完成的摘要", checkpoint), commit(initial, "迟到的摘要", checkpoint)])
+    assert.deepEqual(attempts, [true, false])
+    const current = await getSummary()
+    assert.equal(current.summary, "先完成的摘要")
+    assert.equal(await commit(null, null, null, true), true)
+    assert.equal(await commit(current, "旧任务写回", checkpoint), false)
+    assert.equal((await getSummary()).summary, null)
+    assert.deepEqual(await sync("A"), coreBefore)
+  })
+
+  await t.test("shared context CAS preserves newer work and rejects a changed binding", async () => {
+    const shared = await query("insert into shared_contexts (user_id,title) values ('user','合成项目') returning id,updated_at::text")
+    const bound = await query("update conversations set shared_context_id=$1,shared_context_bound_at=clock_timestamp() where conversation_id='A' returning shared_context_bound_at::text", [shared.id])
+    const commit = async (version, content) => (await query(
+      "select xiaoc_commit_shared_working_context('user','A',$1,$2,$3,$4) as committed",
+      [shared.id, bound.shared_context_bound_at, version, JSON.stringify({ progress: content })],
+    )).committed
+    const results = await Promise.all([commit(shared.updated_at, "新版"), commit(shared.updated_at, "旧版")])
+    assert.deepEqual(results, [true, false])
+    const current = await query("select working_context, updated_at::text from shared_contexts where id=$1", [shared.id])
+    assert.equal(current.working_context.progress, "新版")
+    await db.exec("update conversations set shared_context_bound_at = clock_timestamp() + interval '1 second' where conversation_id='A'")
+    assert.equal(await commit(current.updated_at, "已解绑结果"), false)
+  })
+
+  await t.test("metadata patches merge under the row lock and preserve provenance and attachments", async () => {
+    const message = await add("A", "合成消息", 11000)
+    await query("update messages set role='assistant',metadata=$2 where id=$1", [
+      message.id, JSON.stringify({ attachments: [{ id: "synthetic-image" }], crossWindowHistoryDerived: true }),
+    ])
+    const patch = async (owner, role, value) => (await query(
+      "select xiaoc_merge_message_metadata($1,'A',$2,$3,$4) as committed",
+      [owner, message.id, role, JSON.stringify(value)],
+    )).committed
+    assert.deepEqual(await Promise.all([
+      patch("user", "assistant", { activeConversationContext: { items: [] } }),
+      patch("user", "assistant", { sharedContext: { id: "synthetic-context" } }),
+    ]), [true, true])
+    assert.equal(await patch("foreign", "assistant", { attachments: [] }), false)
+    assert.equal(await patch("user", "user", { attachments: [] }), false)
+    const row = await query("select metadata from messages where id=$1", [message.id])
+    assert.deepEqual(row.metadata, {
+      attachments: [{ id: "synthetic-image" }], crossWindowHistoryDerived: true,
+      activeConversationContext: { items: [] }, sharedContext: { id: "synthetic-context" },
+    })
+    for (const name of ["xiaoc_merge_message_metadata", "xiaoc_commit_shared_working_context",
+      "xiaoc_commit_conversation_summary", "xiaoc_read_chat_memory_state", "xiaoc_current_address_preferences"]) {
+      const grants = await query(`select has_function_privilege('authenticated',p.oid,'execute') as authenticated,
+        has_function_privilege('anon',p.oid,'execute') as anon, has_function_privilege('service_role',p.oid,'execute') as service
+        from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname = $1`, [name])
+      assert.deepEqual(grants, { authenticated: false, anon: false, service: true })
+    }
   })
 })

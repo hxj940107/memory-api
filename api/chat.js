@@ -1,3 +1,4 @@
+import { commitSharedWorkingContext, mergeMessageMetadata } from "../lib/conversationPersistence.js"
 import { isMomentSourceGrounded, isMomentImageGrounded } from "../lib/momentNarration.js"
 import { isAlbumTopicRelevant } from "../lib/sharedAlbumIntent.js"
 import { buildAlbumVisionMessage } from "../lib/sharedAlbumVision.js"
@@ -101,7 +102,7 @@ import {
   readStoredCoreMemorySnapshot,
   readSyncedOwnedCoreSnapshot,
 } from "../lib/coreMemorySnapshot.js"
-import { isPrivateCurrentMemoryEnabled, PRIVATE_CURRENT_MEMORY_REPLY_RULES } from "../lib/privateCurrentMemory.js"
+import { formatCurrentAddressPreferences, isPrivateCurrentMemoryEnabled, PRIVATE_CURRENT_MEMORY_REPLY_RULES } from "../lib/privateCurrentMemory.js"
 import {
   BP1_CACHE_KEEPALIVE_SOURCE_TYPE,
   BP1_CACHE_KEEPALIVE_TASK_TYPE,
@@ -727,7 +728,7 @@ async function updateActiveConversationContext({
         schedulingDiagnostics.push(scheduling)
       }
       await saveActiveConversationContext(
-        assistant_message_id,
+        user_id, conversation_id, assistant_message_id,
         nextActiveContext,
         {
           candidates: proactiveCandidates,
@@ -1028,49 +1029,31 @@ async function getLatestConversationContinuity(user_id, conversation_id) {
   }
 }
 
-async function saveActiveConversationContext(messageId, context, proactiveShadow = null) {
+async function saveActiveConversationContext(userId, conversationId, messageId, context, proactiveShadow = null) {
   if (!messageId) return false
 
   const normalized = normalizeActiveConversationContext(context)
   if (!normalized) return false
 
-  const { data: message, error: readError } = await supabase
-    .from("messages")
-    .select("metadata")
-    .eq("id", messageId)
-    .maybeSingle()
-
-  if (readError) throw readError
-
-  const { error } = await supabase
-    .from("messages")
-    .update({
-      metadata: {
-        ...(message?.metadata || {}),
-        activeConversationContext: normalized,
-        ...(proactiveShadow
-          ? {
-              proactiveAttentionCandidates: normalizeProactiveAttentionCandidates(
-                proactiveShadow.candidates
-              ),
-              proactiveAttentionDiagnostics: proactiveShadow.diagnostics || [],
-              proactiveAttentionShadow: {
-                mode: "shadow",
-                merge: proactiveShadow.mergeDiagnostics || null,
-                judge: proactiveShadow.judgeDiagnostics || null,
-                prefilter: proactiveShadow.judgePrefilterDiagnostics || null,
-                active_provenance: proactiveShadow.activeProvenanceDiagnostics || [],
-                scheduling: proactiveShadow.schedulingDiagnostics || [],
-                evaluated_at: new Date().toISOString(),
-              },
-            }
-          : {}),
-      },
-    })
-    .eq("id", messageId)
-
-  if (error) throw error
-  return true
+  return mergeMessageMetadata(supabase, {
+    userId, conversationId, messageId, role: "assistant",
+    patch: {
+      activeConversationContext: normalized,
+      ...(proactiveShadow ? {
+        proactiveAttentionCandidates: normalizeProactiveAttentionCandidates(proactiveShadow.candidates),
+        proactiveAttentionDiagnostics: proactiveShadow.diagnostics || [],
+        proactiveAttentionShadow: {
+          mode: "shadow",
+          merge: proactiveShadow.mergeDiagnostics || null,
+          judge: proactiveShadow.judgeDiagnostics || null,
+          prefilter: proactiveShadow.judgePrefilterDiagnostics || null,
+          active_provenance: proactiveShadow.activeProvenanceDiagnostics || [],
+          scheduling: proactiveShadow.schedulingDiagnostics || [],
+          evaluated_at: new Date().toISOString(),
+        },
+      } : {}),
+    },
+  })
 }
 
 async function saveUserMessage(
@@ -1726,6 +1709,17 @@ async function syncOwnedCoreMemorySnapshot({ conversationId, userId, refresh }) 
   const snapshot = readSyncedOwnedCoreSnapshot(Array.isArray(data) ? data[0] : data)
   if (refresh && !snapshot) throw new Error("Owned Core snapshot sync returned no state")
   return snapshot
+}
+
+async function readChatMemoryState({ conversationId, userId }) {
+  const { data, error } = await supabase.rpc("xiaoc_read_chat_memory_state", {
+    p_user_id: userId,
+    p_conversation_id: conversationId,
+  })
+  if (error) throw error
+  const coreMemorySnapshot = readSyncedOwnedCoreSnapshot(data?.core)
+  if (!coreMemorySnapshot) throw new Error("Owned Core snapshot sync returned no state")
+  return { coreMemorySnapshot, addressPreferences: data.address }
 }
 
 async function initializeCoreMemorySnapshot(candidate) {
@@ -3116,33 +3110,20 @@ async function maybeUpdateBoundSharedContext({
     ...(!workingContext ? { failedAt: new Date().toISOString() } : {}),
   }
   if (workingContext) {
-    const { error: updateError } = await supabase
-      .from("shared_contexts")
-      .update({ working_context: workingContext, updated_at: new Date().toISOString() })
-      .eq("id", sharedContext.id)
-      .eq("user_id", userId)
-    if (updateError) throw updateError
+    const committed = await commitSharedWorkingContext(supabase, {
+      userId, conversationId, sharedContext, workingContext,
+    })
+    if (!committed) update.reason = "shared_context_advanced"
   }
   console.log("AI TASK USAGE:", {
     request_purpose: "shared_context_batch_update",
     model: AI_MODELS.memoryJudge,
     ...buildPromptCacheUsageLog(result.usage),
   })
-  const { data: storedMessage } = await supabase
-    .from("messages")
-    .select("metadata")
-    .eq("id", assistantMessageId)
-    .eq("user_id", userId)
-    .maybeSingle()
-  await supabase.from("messages").update({
-    metadata: {
-      ...(storedMessage?.metadata || {}),
-      sharedContext: getSharedContextDiagnostics(sharedContext, {
-        injected: true,
-        update,
-      }),
-    },
-  }).eq("id", assistantMessageId).eq("user_id", userId)
+  await mergeMessageMetadata(supabase, {
+    userId, conversationId, messageId: assistantMessageId, role: "assistant",
+    patch: { sharedContext: getSharedContextDiagnostics(sharedContext, { injected: true, update }) },
+  })
   return update
 }
 // --------------------
@@ -3423,18 +3404,18 @@ if (shouldUpdateSummaryAfterReply) {
 
 // 3. memory (NEW SMART)
 
-const coreMemorySnapshot = currentMemoryEnabled ? await syncOwnedCoreMemorySnapshot({
-  conversationId: cid, userId: user_id, refresh: true,
-}) : await ensureCoreMemorySnapshot({
-  conversationId: cid,
-  readSnapshot: readCoreMemorySnapshot,
-  initializeSnapshot: initializeCoreMemorySnapshot,
-  initializeOwnedSnapshot: ({ conversationId }) => initializeOwnedCoreMemorySnapshot({
-    conversationId,
-    userId: user_id,
-  }),
-  authorityMode: memoryAuthorityMode,
-})
+const { coreMemorySnapshot, addressPreferences } = currentMemoryEnabled
+  ? await readChatMemoryState({ conversationId: cid, userId: user_id })
+  : { coreMemorySnapshot: await ensureCoreMemorySnapshot({
+      conversationId: cid,
+      readSnapshot: readCoreMemorySnapshot,
+      initializeSnapshot: initializeCoreMemorySnapshot,
+      initializeOwnedSnapshot: ({ conversationId }) => initializeOwnedCoreMemorySnapshot({
+        conversationId, userId: user_id,
+      }),
+      authorityMode: memoryAuthorityMode,
+    }), addressPreferences: {} }
+
 
 const attributionCorrectionContext = isAttributionCorrection(message)
   ? `【Attribution Correction｜说话人纠正】
@@ -3527,7 +3508,10 @@ try {
         currentConversationId: cid,
       },
       memoryBudget: memoryContextBudget,
-      excludedMemoryIds: coreMemorySnapshot.sourceMemoryIds || [],
+      excludedMemoryIds: [
+        ...(coreMemorySnapshot.sourceMemoryIds || []),
+        ...Object.values(addressPreferences || {}).flatMap(preference => preference.state === "active" ? [preference.id] : []),
+      ],
       shadowOnly: false,
       env: process.env,
       embeddingProvider: memoryEmbeddingProvider,
@@ -3657,6 +3641,7 @@ const systemDynamicRules = joinContextBlocks([
 
 const dynamicPromptContext = joinContextBlocks([
   environmentContext,
+  formatCurrentAddressPreferences(addressPreferences),
   formatDeviceActivityContext(recentDeviceActivity, {
     recentMessages: historyCandidates,
     currentMessage: message,
@@ -4111,32 +4096,13 @@ console.log("======================================\n")
             imageLengths: normalizedImageUrls.map(url => url.length),
             descriptionLength: imageDescription.length,
           })
-          const { data: imageMessage } = await supabase
-            .from("messages")
-            .select("metadata")
-            .eq("user_id", user_id)
-            .eq("id", userMessageId)
-            .maybeSingle()
-
-          const { error: imageDescriptionError } = await supabase
-            .from("messages")
-            .update({
-              metadata: {
-                ...(imageMessage?.metadata || {}),
-                ...(imageDescription ? { imageDescription } : {})
-              }
+          if (imageDescription) {
+            await mergeMessageMetadata(supabase, {
+              userId: user_id, conversationId: cid, messageId: userMessageId, role: "user",
+              patch: { imageDescription },
             })
-            .eq("user_id", user_id)
-            .eq("id", userMessageId)
-
-          if (imageDescriptionError) {
-            console.error("image description save failed:", imageDescriptionError)
           }
 
-          console.log("IMAGE DESCRIPTION SAVED:", {
-            userMessageId,
-            error: imageDescriptionError?.message || null
-          })
         } catch (err) {
           console.error("image metadata task failed:", err)
         }

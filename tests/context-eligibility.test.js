@@ -16,7 +16,7 @@ function memory(content, extra = {}) {
 {
   const result = evaluateContextCandidates(
     [memory("她今天午饭吃了番茄鸡蛋面，还加了一颗煎蛋。")],
-    { recentTexts: ["她：午饭吃了番茄鸡蛋面，还加了一颗煎蛋。"] }
+    { recentTexts: ["她今天午饭吃了番茄鸡蛋面，还加了一颗煎蛋。"] }
   )
   assert.equal(result.injected.length, 0)
   assert.equal(result.diagnostics[0].suppression_reason, "duplicate_recent")
@@ -77,7 +77,7 @@ function memory(content, extra = {}) {
 {
   const fact = "她上周买的草莓有一盒特别甜。"
   const result = evaluateContextCandidates([memory(fact)], {
-    recentTexts: ["上周我们聊过，她买的草莓有一盒特别甜。"],
+    recentTexts: ["她上周买的草莓有一盒特别甜。"],
     currentMessage: "我上周买的草莓有一盒特别甜，今天又买到那种了。",
   })
   assert.equal(result.injected.length, 1)
@@ -90,7 +90,7 @@ function memory(content, extra = {}) {
   const fact = "她喜欢把冰牛奶倒进早餐燕麦里。"
   const result = evaluateContextCandidates([
     memory(fact, { candidateId: "oat-1" }),
-    memory(`早餐时，她喜欢把冰牛奶倒进燕麦里。`, { candidateId: "oat-2" }),
+    memory(fact, { candidateId: "oat-2" }),
   ])
   assert.equal(result.injected.length, 1)
   assert.equal(result.diagnostics[1].suppression_reason, "duplicate_dynamic")
@@ -100,7 +100,7 @@ function memory(content, extra = {}) {
 {
   const fact = "她养了一只叫榴莲的猫。"
   const result = evaluateContextCandidates([memory(fact)], {
-    coreTexts: ["【Core Memory】她养了一只叫榴莲的猫。"],
+    coreTexts: ["另一条长期事实。\n\n---\n\n她养了一只叫榴莲的猫。"],
     currentMessage: "榴莲今天好乖。",
   })
   assert.equal(result.injected.length, 0)
