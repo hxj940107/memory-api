@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import test from "node:test"
 import vm from "node:vm"
+import { commitProactiveContact, isProactiveContactBoundary, isUnknownProactiveDelivery, readRecentProactiveContacts } from "../lib/proactiveContact.js"
 import {
   BACKGROUND_PROCESSING_STALE_MS, getMarkedRetryCount, planBackgroundFailure, stripRetryMarker, withRetryMarker,
 } from "../lib/backgroundTaskReliability.js"
@@ -10,11 +11,12 @@ const source = readFileSync(new URL("../api/memory.js", import.meta.url), "utf8"
 const section = (start, end) => source.slice(source.indexOf(`async function ${start}(`), source.indexOf(`async function ${end}(`))
 const worker = [
   section("commitMomentActivity", "enqueueProactiveTask"),
+  section("saveProactiveMessage", "sendPersistedProactivePush"),
   section("executeMomentPrivateFollowUp", "getMomentInteractionReadAt"),
   section("checkPendingMomentsForXiaoC", "flushSharedContextForConversation"),
 ].join("\n")
 
-function fixture({ decision = "like_and_comment", loseLike = false, generateComment } = {}) {
+function fixture({ decision = "like_and_comment", loseLike = false, generateComment, otherSourceWins = false } = {}) {
   let now = Date.parse("2026-12-20T08:00:00Z")
   class FixtureDate extends Date {
     constructor(value = now) { super(value) }
@@ -49,8 +51,12 @@ function fixture({ decision = "like_and_comment", loseLike = false, generateComm
       return query
     },
     async rpc(name, input) {
-      assert.equal(name, "xiaoc_commit_moment_activity")
-      const { p_activity_id: id, p_user_id: owner, p_claimed_at: claim, p_action: action, p_content: content } = input
+      if (name === "xiaoc_read_proactive_contacts") return { data: { contacts: [], latest_user_id: null, latest_contact_id: null } }
+      const coordinated = name === "xiaoc_commit_proactive_contact"
+      assert.ok(coordinated || name === "xiaoc_commit_moment_activity")
+      const { p_user_id: owner, p_claimed_at: claim, p_content: content } = input
+      const id = coordinated ? input.p_work_id : input.p_activity_id
+      const action = coordinated ? input.p_source : input.p_action
       assert.equal(id, row.id)
       assert.equal(owner, row.user_id)
       if (row.status !== "processing" || row.updated_at !== claim) return { data: { status: "stale" } }
@@ -67,9 +73,11 @@ function fixture({ decision = "like_and_comment", loseLike = false, generateComm
         row.comment_id = "comment"
         return { data: { status: "applied", id: row.comment_id } }
       }
-      assert.equal(action, "private_follow_up")
+      assert.equal(action, coordinated ? "moment_private_follow_up" : "private_follow_up")
       if (row.private_follow_up_message_id) return { data: { status: "already_applied", id: row.private_follow_up_message_id } }
       if (content === null) return { data: { status: "ready" } }
+      assert.equal(coordinated, true)
+      if (otherSourceWins) return { data: { status: "contact_advanced" } }
       stats.privateMessages += 1
       row.private_follow_up_message_id = "private"
       return { data: { status: "applied", id: row.private_follow_up_message_id } }
@@ -78,6 +86,7 @@ function fixture({ decision = "like_and_comment", loseLike = false, generateComm
   const run = vm.runInNewContext(`${worker}\ncheckPendingMomentsForXiaoC`, {
     supabase, Date: FixtureDate, BACKGROUND_PROCESSING_STALE_MS, getMarkedRetryCount, planBackgroundFailure,
     stripRetryMarker, withRetryMarker,
+    commitProactiveContact, isProactiveContactBoundary, isUnknownProactiveDelivery, readRecentProactiveContacts,
     judgeXiaoCMomentActivity: async () => { stats.judgments += 1; return { decision, reason: "fixture" } },
     parseMomentImage: () => ({}),
     generateXiaoCCommentForUserMoment: async () => {
@@ -135,4 +144,16 @@ test("a private Moment reply pushes only on a newly committed delivery", async (
   assert.equal(f.stats.generations, 1)
   assert.equal(f.stats.privateMessages, 1)
   assert.deepEqual(f.stats.pushes, ["private"])
+})
+
+test("a private Moment displaced by another contact during generation does not run the model again", async () => {
+  const f = fixture({ decision: "private_follow_up", otherSourceWins: true })
+  await f.run()
+  assert.equal(f.row.status, "skipped")
+  assert.equal(f.row.decision_reason, "contact_advanced")
+  f.advance(16)
+  await f.run()
+  assert.equal(f.stats.generations, 1)
+  assert.equal(f.stats.privateMessages, 0)
+  assert.deepEqual(f.stats.pushes, [])
 })

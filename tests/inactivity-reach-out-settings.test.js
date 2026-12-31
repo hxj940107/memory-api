@@ -91,7 +91,7 @@ test("inactivity generation varies natural companion approaches without performi
   assert.match(memorySource, /不能写“某人，你在哪”/)
   assert.match(memorySource, /一条最多一个称呼/)
   assert.match(memorySource, /最近实际发送过的主动消息/)
-  assert.match(memorySource, /recentProactiveMessages/)
+  assert.match(memorySource, /formatProactiveContactHistory\(recentContext\.contactHistory\)/)
   assert.match(memorySource, /某人/)
   assert.match(memorySource, /联系次数增加不要求语气固定升级/)
   assert.match(memorySource, /已经自然结束或完整回应的话题不会因为经过一段时间重新变成待续内容/)

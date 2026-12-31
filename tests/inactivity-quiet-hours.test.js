@@ -3,6 +3,7 @@ import test from "node:test"
 import vm from "node:vm"
 import { readFileSync } from "node:fs"
 import { capInactivityOpportunityAtCeiling, getInactivitySilenceState } from "../lib/inactivityReachOut.js"
+import { isProactiveContactBoundary } from "../lib/proactiveContact.js"
 
 const memory = readFileSync("api/memory.js", "utf8")
 const chat = readFileSync("api/chat.js", "utf8")
@@ -27,6 +28,8 @@ function executor(at, { crossDuringGeneration = false, crossDuringSave = false, 
     Date: Clock, WEATHER_SHADOW_TASK_TYPE: "weather", PROACTIVE_ATTENTION_WAKEUP_TASK_TYPE: "attention", BP1_CACHE_KEEPALIVE_TASK_TYPE: "cache",
     isProactiveQuietHours: (date = new Clock()) => quiet(date), getNextProactiveMorning: (date = new Clock()) => morning(date),
     validateInactivityReachOutTask: async () => ({ allowed: true }), getProactiveMessageCooldown: async () => null,
+    readRecentProactiveContacts: async () => ({ contacts: [], latest_user_id: null, latest_contact_id: null }),
+    isProactiveContactBoundary,
     reserveInactivityContact: async (_client, t) => ({ row: { payload: {} }, deliveryTask: t }),
     persistInactivityCandidate: async () => {}, releaseInactivityContact: async () => {}, updateInactivityContact: async () => {},
     getInactivitySoftFallbackAt: () => null,
@@ -40,7 +43,7 @@ function executor(at, { crossDuringGeneration = false, crossDuringSave = false, 
       maybeSingle: async () => { calls.latest++; return { data: { id: advanced ? "new-user" : "anchor" } } } }; return q } },
     hasConversationAdvancedSinceInactivityAnchor: (t, latest) => latest.id !== t.payload.silence_anchor_message_id,
     getLastConversationId: async () => "chat",
-    saveProactiveMessage: async () => { if (crossDuringSave) throw Object.assign(new Error("quiet_hours"), { code: "INACTIVITY_QUIET_HOURS" }); calls.save++; return "sent" },
+    saveProactiveMessage: async () => { if (crossDuringSave) throw Object.assign(new Error("quiet_hours"), { code: "INACTIVITY_QUIET_HOURS" }); calls.save++; return { messageId: "sent", conversationId: "chat" } },
     enqueueNextInactivityReachOutTask: async () => null,
   }
   const run = vm.runInNewContext(section(memory, "async function executeProactiveTask(", "async function checkPendingProactiveTasks(") + "\nexecuteProactiveTask", context)
@@ -110,7 +113,7 @@ test("worker no longer exempts inactivity ceiling; persistence checks before ins
   const body = memory.slice(start, memory.indexOf("\nasync function ", start + 1))
   let writes = 0
   const run = vm.runInNewContext(body + "\nsaveProactiveMessage", {
-    isProactiveQuietHours: () => true, supabase: { from() { writes++; throw new Error("must not insert") } },
+    isProactiveQuietHours: () => true, supabase: {}, commitProactiveContact: () => { writes++; throw new Error("must not insert") },
   })
   await assert.rejects(run({ user_id: "user", task: { type: "inactivity_reach_out" } }), /quiet_hours/)
   assert.equal(writes, 0)

@@ -186,7 +186,7 @@ for (const [field, reason] of [
   assert.match(memoryApi, /onConflict: "user_id,type,source_type,source_id"/)
   assert.match(
     memoryApi,
-    /select\("id,user_id,conversation_id,type,source_type,source_id,status,due_at,reason,payload,created_at"\)/,
+    /select\("id,user_id,conversation_id,type,source_type,source_id,status,due_at,reason,payload,created_at,updated_at,message_id"\)/,
   )
 }
 
@@ -199,6 +199,14 @@ for (const [field, reason] of [
     now: "2026-08-28T07:00:00.000Z",
   })
   assert.equal(missing.action, "upsert")
+  const unknown = planExistingCandidateWakeupReconciliation({
+    candidate: future,
+    existingTask: { status: "failed", last_error: "PROACTIVE_CONTACT_OUTCOME_UNKNOWN" },
+    sourceMessageValid: true,
+    now: "2026-08-28T07:00:00.000Z",
+  })
+  assert.equal(unknown.action, "none")
+  assert.equal(unknown.reason, "delivery_outcome_unknown")
   assert.equal(missing.scheduled_for, future.expected_window.start)
 
   const pendingTask = {

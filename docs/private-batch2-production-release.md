@@ -2,6 +2,8 @@
 
 发布窗口为 2027-01-01（Asia/Shanghai）。范围为 R2 跨功能事实来源保护和 R3 朋友圈互动幂等。沿用 321 项相关回归、7 项隔离 SQL 验收和原生 PostgreSQL 18.4 并发证据。现有 iOS 客户端兼容本批后端。
 
+第二批已关闭。沿用下列生产验收及调度恢复记录。
+
 ## Git 与后端
 
 - 发布提交 `53f780823e7c6e2fbec1c8f7ad49daf3ae2c256b` 已快进推送到 Private `main`。GitHub 上 Vercel 状态为 success。独立核对生产别名 `memory-api-beta.vercel.app` 指向 READY deployment `dpl_5SEXCz96A1CAwUUQCDwiR8x2yCmC`，该 deployment 的 Git SHA 与发布提交一致，创建时间为 00:53:14（Asia/Shanghai）。Functions 为 12/12。 [第二批生产部署](https://vercel.com/hxj1/memory-api/5SEXCz96A1CAwUUQCDwiR8x2yCmC)

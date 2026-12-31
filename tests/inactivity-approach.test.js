@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs'
 import { buildInactivityApproachPolicy, loadInactivityActivityContext } from '../lib/inactivityApproach.js'
 import { parseInactivityGeneration, validateInactivityGeneration, canUseInactivitySoftFallback } from '../lib/inactivityGeneration.js'
 import { getInactivitySilenceState } from '../lib/inactivityReachOut.js'
+import { formatProactiveContactHistory } from '../lib/proactiveContact.js'
 
 const now = Date.parse('2026-10-30T05:00:00Z')
 const owner = '11111111-1111-4111-8111-111111111111'
@@ -51,20 +52,26 @@ async function generate({ ceiling = false, activity = '', quiet = false, express
     getInactivityAttemptIndex:()=>1, getInactivitySilenceState:()=>({ceiling_contact_required:ceiling,silence_duration_minutes:720,prior_decline_count:2,reconsideration_count:2}),
     getCurrentInactivityReachOutMode:async()=> 'frequent',
     loadInactivityActivityContext:async()=>{reads++;return activity},supabase:{},
-    formatTimedInactivityMessages:()=> '00:58 过去的哄睡对话',trimText:s=>s||'',
+    formatTimedInactivityMessages:()=> '00:58 过去的哄睡对话',trimText:s=>s||'', formatProactiveContactHistory,
     systemPrompt:'FIXTURE_PERSONA',MOMENT_TIMEZONE:'Asia/Shanghai',buildInactivityApproachPolicy,
     callSmallLLM:async(messages,options)=>{calls++;request={messages,options};return JSON.stringify({...(expressionOnly ? {} : {should_send:true}),contact_motivation:'想找她撒娇',topic_state:'completed',temporal_fit:true,self_continuity:true,should_reference_topic:false,message:'想你了，分我一点陪伴好不好。'})},
     parseInactivityGeneration,validateInactivityGeneration,canUseInactivitySoftFallback,
     cleanProactiveMessage:s=>s,validateProactiveHistoricalClaims:()=>({valid:true}),
     isBadProactiveMessage:()=>false,isTimeInappropriateReachOut:()=>false,isTemporallyUnsupportedReachOut:()=>false,
   })
-  const result = await run({expressionOnly,user_id:'user',task:{payload:{}},recentContext:{messages:[{role:'user',content:'过去的哄睡'}],recentProactiveMessages:[]}})
+  const result = await run({ expressionOnly, user_id: 'user', task: { payload: {} }, recentContext: {
+    messages: [{ role: 'user', content: '过去的哄睡' }], contactHistory: { contacts: [{
+      role: 'assistant', created_at: '2026-10-30T04:00:00Z', source: 'moment_private_follow_up',
+      content: '刚才看见你发的了。', response: 'no_later_user_message',
+    }] },
+  } })
   return { result, request, calls, reads }
 }
 test('completed bedtime topic can yield a relationship-only message in the same single model call', async()=>{
   const f = await generate()
   assert.equal(f.calls,1);assert.equal(f.result.skipped,undefined)
   assert.match(f.result.content,/想你了/)
+  assert.match(f.request.messages[1].content,/朋友圈私聊｜之后未见她发消息/)
   assert.match(f.request.messages[0].content,/没有新话题.*不是充分依据/)
   assert.match(f.request.messages[0].content,/她现在仍在睡觉/)
   assert.equal(f.request.options.max_tokens,220)

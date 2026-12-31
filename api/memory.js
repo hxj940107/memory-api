@@ -1,6 +1,10 @@
 import { privateErrorFields, providerHttpError } from "../lib/privateDiagnostics.js"
 import { commitSharedWorkingContext, mergeMessageMetadata } from "../lib/conversationPersistence.js"
 import { classifyConversationEvidence, isLocalConversationEvidence } from "../lib/conversationEvidence.js"
+import {
+  commitProactiveContact, formatProactiveContactHistory, isProactiveContactBoundary,
+  isUnknownProactiveDelivery, readLatestProactiveContact, readRecentProactiveContacts,
+} from "../lib/proactiveContact.js"
 import { isMomentSourceGrounded, isMomentImageGrounded } from "../lib/momentNarration.js"
 import { generateAssociationCues } from "../lib/memoryAssociationShadow.js"
 import { normalizeMomentCandidateForPublish } from "../lib/momentEventTime.js"
@@ -69,7 +73,6 @@ import {
   hasConversationAdvancedSinceInactivityAnchor,
   planInactivityLifecycleRecovery,
   planInactivityReconsideration,
-  shouldApplyProactiveCooldown,
 } from "../lib/inactivityReachOut.js"
 import {
   formatTimedInactivityMessages,
@@ -1497,7 +1500,7 @@ function isBadProactiveMessage(content) {
   )
 }
 
-async function generateMomentPrivateFollowUpMessage({ user_id, moment, reason }) {
+async function generateMomentPrivateFollowUpMessage({ user_id, moment, reason, contactHistory }) {
   const pinMemory = await fetchPinnedMemoryText(user_id).catch(() => "")
   const image = parseMomentImage(moment.image_key).image
   const userContent = [
@@ -1508,6 +1511,8 @@ async function generateMomentPrivateFollowUpMessage({ user_id, moment, reason })
 
 朋友圈正文：${trimText(moment.text, 500) || "没有配文字"}
 你的内部判断：${trimText(reason, 300) || "需要私下关心"}
+
+${formatProactiveContactHistory(contactHistory)}
 
 请生成一条你主动发给她的私聊消息。
 `,
@@ -1556,7 +1561,7 @@ ${trimText(pinMemory, 1800) || "暂无额外记忆"}
   return message
 }
 
-async function generatePlanFollowUpMessage({ user_id, task }) {
+async function generatePlanFollowUpMessage({ user_id, task, contactHistory }) {
   const pinMemory = await fetchPinnedMemoryText(user_id).catch(() => "")
   const payload = task.payload || {}
   const assistantReply = await loadProactiveFallbackReply(task)
@@ -1591,6 +1596,8 @@ ${trimText(pinMemory, 1800) || "暂无额外记忆"}
 当时你回复：${assistantReply}
 需要回访的事：${trimText(payload.event, 120)}
 回访原因：${trimText(task.reason, 240)}
+
+${formatProactiveContactHistory(contactHistory)}
 
 请生成现在要主动发给她的话。
 `,
@@ -1653,17 +1660,10 @@ async function getRecentInactivityContext(task) {
       message.metadata?.activeConversationContext
     ))
     .find(Boolean) || { items: [] }
-  const recentProactiveMessages = allMessages
-    .filter(message => message.role === "assistant" && message.metadata?.proactive && isLocalConversationEvidence(message))
-    .slice(-5)
-    .map(message => trimText(message.content, 90))
-    .filter(Boolean)
-
   return {
     messages,
     state: detectRecentConversationState(messages, fallback),
     mentionPreferencesPrompt: formatMentionPreferences(latestActiveContext),
-    recentProactiveMessages,
   }
 }
 
@@ -1866,10 +1866,7 @@ ${activityContext || "暂无可用的近期App活动信号；没有信号不影�
 最近聊天上下文：
 ${contextMessages}
 
-最近实际发送过的主动消息（用于避免重复表达意图、措辞、称呼和靠近方式）：
-${recentContext.recentProactiveMessages?.length
-  ? recentContext.recentProactiveMessages.map(item => `- ${item}`).join("\n")
-  : "暂无"}
+${formatProactiveContactHistory(recentContext.contactHistory)}
 
 站在当前时间继续你和她的生活，完成判断并输出 JSON。
 `,
@@ -2194,7 +2191,7 @@ async function getWeatherLiveExecutionContext(task, signalSignature, now = new D
   }
 }
 
-async function generateWeatherLiveMessage({ payload, signal, rhythm, recentMessages }) {
+async function generateWeatherLiveMessage({ payload, signal, rhythm, recentMessages, contactHistory }) {
   const raw = await callSmallLLM([
     {
       role: "system",
@@ -2220,7 +2217,9 @@ async function generateWeatherLiveMessage({ payload, signal, rhythm, recentMessa
 生活节奏判断：${JSON.stringify(rhythm)}
 
 近期共同经历：
-${formatWeatherShadowRecentContext(recentMessages)}`,
+${formatWeatherShadowRecentContext(recentMessages)}
+
+${formatProactiveContactHistory(contactHistory)}`,
     },
   ], {
     requestPurpose: "weather_limited_send_generation",
@@ -2234,6 +2233,11 @@ ${formatWeatherShadowRecentContext(recentMessages)}`,
 
 async function executeWeatherShadowCheck(task) {
   const payload = task.payload || {}
+  if (task.message_id) {
+    await consumePendingInactivityWithProactiveMessage({ ownerTask: task, messageId: task.message_id,
+      conversationId: task.conversation_id, skipReason: "本轮由天气主动联系完成联系，避免同一时段重复发送" })
+    return { messageId: task.message_id, conversationId: task.conversation_id }
+  }
   const [forecast, calendar, recentMessages] = await Promise.all([
     fetchWeatherForecast(payload),
     fetchChinaCalendarDay(payload.local_date),
@@ -2295,11 +2299,13 @@ async function executeWeatherShadowCheck(task) {
     }
   }
 
+  const contactHistory = await readRecentProactiveContacts(supabase, task.user_id)
   const generation = await generateWeatherLiveMessage({
     payload,
     signal,
     rhythm,
     recentMessages,
+    contactHistory,
   })
   const generationDiagnostics = {
     parsed: generation.parsed,
@@ -2372,12 +2378,13 @@ async function executeWeatherShadowCheck(task) {
     }
   }
 
-  const conversationId = await getLastConversationId(task.user_id)
-  const messageId = await saveProactiveMessage({
+  const targetConversationId = await getLastConversationId(task.user_id)
+  const { messageId, conversationId } = await saveProactiveMessage({
     user_id: task.user_id,
-    conversation_id: conversationId,
+    conversation_id: targetConversationId,
     content,
     task,
+    snapshot: contactHistory,
     metadata: {
       weatherLiveSend: {
         mode: "limited_send",
@@ -2772,20 +2779,9 @@ async function validateInactivityReachOutTask(task) {
 
 async function getProactiveMessageCooldown(task) {
   const cutoff = new Date(Date.now() - 90 * 60 * 1000)
-  const { data, error } = await supabase
-    .from("messages")
-    .select("id,created_at,metadata")
-    .eq("user_id", task.user_id)
-    .eq("role", "assistant")
-    .gte("created_at", cutoff.toISOString())
-    .order("created_at", { ascending: false })
-    .limit(12)
-
-  if (error) throw error
-
-  const recent = (data || []).find((message) =>
-    shouldApplyProactiveCooldown(message, task)
-  )
+  const recent = await readLatestProactiveContact(supabase, task.user_id, {
+    since: cutoff.toISOString(), excludeTaskId: task.id,
+  })
 
   if (!recent) return null
 
@@ -2814,19 +2810,19 @@ async function enqueueNextInactivityReachOutTask({
   task,
   messageId,
   conversationId,
+  deliveredAt,
 }) {
   const mode = await getCurrentInactivityReachOutMode(task.user_id)
   if (mode === "off") return null
 
   const scheduledAt = new Date().toISOString()
-  const { data: anchorMessage, error: anchorError } = await supabase
-    .from("messages")
-    .select("created_at")
-    .eq("user_id", task.user_id)
-    .eq("id", messageId)
-    .maybeSingle()
-  if (anchorError) throw anchorError
-  const silenceAnchorAt = anchorMessage?.created_at || scheduledAt
+  let silenceAnchorAt = deliveredAt
+  if (!silenceAnchorAt) {
+    const { data: anchorMessage, error: anchorError } = await supabase
+      .from("messages").select("created_at").eq("user_id", task.user_id).eq("id", messageId).maybeSingle()
+    if (anchorError) throw anchorError
+    silenceAnchorAt = anchorMessage?.created_at || scheduledAt
+  }
   const delayMinutes = getInactivityReachOutDelayMinutes(mode, "open")
   const rawDueAt = new Date(new Date(silenceAnchorAt).getTime() + delayMinutes * 60 * 1000)
   const cappedDueAt = new Date(capInactivityOpportunityAtCeiling(rawDueAt, silenceAnchorAt))
@@ -3098,7 +3094,7 @@ async function consumePendingInactivityWithProactiveMessage({
 }) {
   const { data: pending, error } = await supabase
     .from("xiaoc_proactive_tasks")
-    .select("id,user_id,conversation_id,type,source_type,source_id,status,due_at,payload,created_at")
+    .select("id,user_id,conversation_id,type,source_type,source_id,status,due_at,payload,created_at,updated_at")
     .eq("user_id", ownerTask.user_id)
     .eq("type", "inactivity_reach_out")
     .eq("status", "pending")
@@ -3111,7 +3107,13 @@ async function consumePendingInactivityWithProactiveMessage({
   const previouslyCountedMessageIds = Array.isArray(pending.payload?.previous_proactive_message_ids)
     ? pending.payload.previous_proactive_message_ids.map(String)
     : []
-  if (previouslyCountedMessageIds.includes(String(messageId))) return null
+  const anchor = getInactivitySilenceState(pending)
+  if (previouslyCountedMessageIds.includes(String(messageId)) || anchor.anchor_message_id === String(messageId)) return null
+
+  const { data: delivery, error: deliveryError } = await supabase.from("messages").select("created_at")
+    .eq("user_id", ownerTask.user_id).eq("id", messageId).maybeSingle()
+  if (deliveryError) throw deliveryError
+  if (!delivery?.created_at || Date.parse(anchor.anchor_at) > Date.parse(delivery.created_at)) return null
 
   const consumedAt = new Date().toISOString()
   const { data: consumed, error: consumeError } = await supabase
@@ -3123,6 +3125,7 @@ async function consumePendingInactivityWithProactiveMessage({
     })
     .eq("id", pending.id)
     .eq("status", "pending")
+    .eq("updated_at", pending.updated_at)
     .select("id")
     .maybeSingle()
   if (consumeError) throw consumeError
@@ -3132,6 +3135,7 @@ async function consumePendingInactivityWithProactiveMessage({
     task: pending,
     messageId,
     conversationId,
+    deliveredAt: delivery.created_at,
   })
 }
 
@@ -3180,68 +3184,34 @@ async function getLastConversationId(user_id) {
   return latest?.conversation_id || `chat_${Date.now()}`
 }
 
-async function saveProactiveMessage({ user_id, conversation_id, content, task, metadata = {} }) {
+async function saveProactiveMessage({ user_id, conversation_id, content, task, snapshot,
+  metadata = {}, deliveryTaskId = null }) {
   // Delivery is scoped to the target window. It does not select that window
   // for the user, including when a worker replays an already delivered task.
-  if (task.id) {
-    const { data: existingMessage, error: existingError } = await supabase
-      .from("messages")
-      .select("id,conversation_id")
-      .eq("user_id", user_id)
-      .eq("role", "assistant")
-      .eq("metadata->>proactiveTaskId", String(task.id))
-      .limit(1)
-      .maybeSingle()
-
-    if (existingError) throw existingError
-    if (existingMessage?.id) {
-      return String(existingMessage.id)
-    }
-  }
-
   if (task.type === "inactivity_reach_out" && isProactiveQuietHours()) {
     throw Object.assign(new Error("quiet_hours"), { code: "INACTIVITY_QUIET_HOURS" })
   }
-  const { data: message, error: messageError } = await supabase
-    .from("messages")
-    .insert({
-      user_id,
-      role: "assistant",
-      content,
-      conversation_id,
-      metadata: {
-        proactive: true,
-        proactiveType: task.type,
-        ...(task.id ? { proactiveTaskId: task.id } : {}),
-        sourceType: task.source_type,
-        sourceId: task.source_id,
-        ...metadata,
-      },
+  let receipt
+  try {
+    receipt = await commitProactiveContact(supabase, {
+      userId: user_id, source: task.type, id: task.id, claimedAt: task.claimedAt,
+      snapshot, conversationId: conversation_id, content, metadata, deliveryTaskId,
     })
-    .select("id")
-    .single()
-
-  if (messageError) throw messageError
-
-  const { data: exists } = await supabase
-    .from("conversations")
-    .select("conversation_id")
-    .eq("user_id", user_id)
-    .eq("conversation_id", conversation_id)
-    .maybeSingle()
-
-  if (!exists) {
-    await supabase
-      .from("conversations")
-      .insert({
-        user_id,
-        conversation_id,
-        title: trimText(content, 20) || "小C",
-      })
+  } catch (error) {
+    if (!isUnknownProactiveDelivery(error)) throw error
+    const moment = task.type === "moment_private_follow_up"
+    const { data } = await supabase.from(moment ? "moment_xiaoc_activity" : "xiaoc_proactive_tasks")
+      .select(moment ? "private_follow_up_message_id" : "message_id,conversation_id")
+      .eq("user_id", user_id).eq("id", task.id).maybeSingle().then(result => result, () => ({}))
+    const id = moment ? data?.private_follow_up_message_id : data?.message_id
+    if (!id) throw error
+    receipt = { status: "already_applied", id, conversation_id: data.conversation_id }
   }
-
-  await sendPersistedProactivePush({ user_id, conversation_id, content, messageId: message.id, type: task.type })
-  return message.id
+  const window = receipt.conversation_id || conversation_id
+  if (receipt.status === "applied") {
+    await sendPersistedProactivePush({ user_id, conversation_id: window, content, messageId: receipt.id, type: task.type })
+  }
+  return { messageId: String(receipt.id), conversationId: window }
 }
 
 async function sendPersistedProactivePush({ user_id, conversation_id, content, messageId, type }) {
@@ -3312,20 +3282,12 @@ async function executeMomentPrivateFollowUp({ activity, moment, reason }) {
   if (receipt.status === "stale") return null
   if (receipt.id) return receipt.id
 
-  const content = await generateMomentPrivateFollowUpMessage({ user_id: activity.user_id, moment, reason })
+  const contactHistory = await readRecentProactiveContacts(supabase, activity.user_id)
+  const content = await generateMomentPrivateFollowUpMessage({ user_id: activity.user_id, moment, reason, contactHistory })
   const conversationId = await getLastConversationId(activity.user_id)
-  const saved = await commitMomentActivity(activity, "private_follow_up", { content, conversationId })
-  if (saved.status === "stale") return null
-  if (saved.status === "applied") {
-    await sendPersistedProactivePush({
-      user_id: activity.user_id,
-      conversation_id: conversationId,
-      content,
-      messageId: saved.id,
-      type: "moment_private_follow_up",
-    })
-  }
-  return saved.id
+  const saved = await saveProactiveMessage({ user_id: activity.user_id, conversation_id: conversationId, content,
+    task: { id: activity.id, claimedAt: activity.claimedAt, type: "moment_private_follow_up" }, snapshot: contactHistory })
+  return saved.messageId
 }
 
 async function getMomentInteractionReadAt(user_id) {
@@ -3432,9 +3394,8 @@ async function loadLatestProactiveAttentionCandidate(task) {
   if (!task.conversation_id || !task.source_id) return null
   const { data, error } = await supabase
     .from("messages")
-    .select("id,metadata,created_at")
+    .select("id,conversation_id,metadata,created_at")
     .eq("user_id", task.user_id)
-    .eq("conversation_id", task.conversation_id)
     .eq("role", "assistant")
     .order("created_at", { ascending: false })
     .order("id", { ascending: false })
@@ -3507,7 +3468,7 @@ async function reconcileExistingProactiveAttentionWakeups({
   const [{ data: tasks, error: tasksError }, { data: sources, error: sourcesError }] = await Promise.all([
     supabase
       .from("xiaoc_proactive_tasks")
-      .select("id,source_id,status,due_at,completed_at,updated_at,payload")
+      .select("id,source_id,status,due_at,completed_at,updated_at,payload,last_error")
       .eq("user_id", userId)
       .eq("type", PROACTIVE_ATTENTION_WAKEUP_TASK_TYPE)
       .eq("source_type", PROACTIVE_ATTENTION_WAKEUP_SOURCE_TYPE)
@@ -3662,11 +3623,12 @@ async function finalizeProactiveAttentionMessageMetadata({
 
 }
 
-async function generateProactiveAttentionMessage(intent, now) {
+async function generateProactiveAttentionMessage(intent, now, contactHistory) {
   const local = getMomentLocalTime(new Date(now))
   const raw = await callSmallLLM(buildProactiveAttentionPrompt({
     systemPrompt,
     intent,
+    recentContactContext: formatProactiveContactHistory(contactHistory),
     localTime: `${local.date} ${String(local.hour).padStart(2, "0")}:${String(local.minute).padStart(2, "0")}`,
   }), {
     requestPurpose: "proactive_event_generation",
@@ -3752,6 +3714,7 @@ async function executeProactiveAttentionWakeup(task) {
   const evaluatedAt = new Date().toISOString()
   const latest = await loadLatestProactiveAttentionCandidate(task)
   if (!latest?.candidate) {
+    if (task.message_id) return { messageId: task.message_id, conversationId: task.conversation_id }
     const execution = evaluateProactiveAttentionExecution({
       candidate: null,
       scheduledFor: task.payload?.scheduled_for || task.due_at,
@@ -3767,7 +3730,7 @@ async function executeProactiveAttentionWakeup(task) {
   const candidate = latest.candidate
   const nextWakeup = planProactiveAttentionWakeup(candidate, { now: evaluatedAt })
   if (
-    nextWakeup.scheduled
+    !task.message_id && nextWakeup.scheduled
     && new Date(nextWakeup.scheduled_for).getTime() > new Date(evaluatedAt).getTime()
   ) {
     return {
@@ -3814,7 +3777,7 @@ async function executeProactiveAttentionWakeup(task) {
   }
 
   if (
-    execution.would_send
+    !task.message_id && execution.would_send
     && rollout.rollout_rejection_reason === "too_early_for_follow_up"
     && rollout.next_evaluation_at
   ) {
@@ -3833,7 +3796,7 @@ async function executeProactiveAttentionWakeup(task) {
 
   // Production remains Shadow unless the explicit server-side flag is exactly true.
   // Keep this branch before context loading, generation, or message persistence.
-  if (!sendEnabled || !execution.would_send || !rollout.rollout_eligible) {
+  if (!task.message_id && (!sendEnabled || !execution.would_send || !rollout.rollout_eligible)) {
     return {
       shadowOnly: true,
       conversationId: task.conversation_id,
@@ -3851,6 +3814,7 @@ async function executeProactiveAttentionWakeup(task) {
   }
 
   const existingMessage = await findExistingProactiveAttentionMessage(task)
+  if (!existingMessage && task.message_id) return { messageId: task.message_id, conversationId: task.conversation_id }
   if (existingMessage) {
     const recoveredDiagnostics = {
       ...sendDiagnostics,
@@ -3886,6 +3850,7 @@ async function executeProactiveAttentionWakeup(task) {
   }
 
   const recentContext = await getRecentInactivityContext(task)
+  const contactHistory = await readRecentProactiveContacts(supabase, task.user_id)
   const intent = buildProactiveAttentionIntent({
     conversationId: task.conversation_id,
     candidate,
@@ -3900,7 +3865,7 @@ async function executeProactiveAttentionWakeup(task) {
   }
   let content
   try {
-    content = await generateProactiveAttentionMessage(intent, evaluatedAt)
+    content = await generateProactiveAttentionMessage(intent, evaluatedAt, contactHistory)
   } catch (error) {
     error.proactiveAttentionSendDiagnostics = {
       ...generatingDiagnostics,
@@ -3982,16 +3947,17 @@ async function executeProactiveAttentionWakeup(task) {
   }
   let messageId
   try {
-    messageId = await saveProactiveMessage({
+    ({ messageId } = await saveProactiveMessage({
       user_id: task.user_id,
       conversation_id: task.conversation_id,
       content,
       task,
+      snapshot: contactHistory,
       metadata: {
         proactiveAttentionEventId: candidate.event_id,
         proactiveAttentionSend: claimedDiagnostics,
       },
-    })
+    }))
   } catch (error) {
     error.proactiveAttentionSendDiagnostics = {
       ...claimedDiagnostics,
@@ -4111,6 +4077,8 @@ async function executeProactiveTask(task) {
     return executeWeatherShadowCheck(task)
   }
 
+  if (task.message_id) return { messageId: task.message_id, conversationId: task.conversation_id }
+
   if (task.type === "inactivity_reach_out") {
     const validation = await validateInactivityReachOutTask(task)
 
@@ -4150,6 +4118,7 @@ async function executeProactiveTask(task) {
   if (task.type === "inactivity_reach_out" && isProactiveQuietHours()) {
     return { deferred: true, dueAt: getNextProactiveMorning(), reason: "quiet_hours" }
   }
+  const contactHistory = await readRecentProactiveContacts(supabase, task.user_id)
   let contactReservation = null
   if (task.type === "inactivity_reach_out") {
     contactReservation = await reserveInactivityContact(supabase, task)
@@ -4167,6 +4136,7 @@ async function executeProactiveTask(task) {
         content: await generatePlanFollowUpMessage({
           user_id: task.user_id,
           task,
+          contactHistory,
         }),
         diagnostics: null,
       }
@@ -4176,7 +4146,7 @@ async function executeProactiveTask(task) {
           ...task,
           payload: { ...task.payload, assistant_reply: await loadProactiveFallbackReply(task) },
         },
-        recentContext,
+        recentContext: { ...recentContext, contactHistory },
         expressionOnly: contactReservation?.expressionOnly === true,
       }))
     if (contactReservation && !contactReservation.generation) {
@@ -4233,20 +4203,29 @@ async function executeProactiveTask(task) {
       return { skipped: true, reason: "生成期间对话已有新的消息，旧沉默窗口失效" }
     }
   }
-  const conversationId = await getLastConversationId(task.user_id)
+  if (task.type === "plan_follow_up" && await getProactiveMessageCooldown(task)) {
+    return { skipped: true, reason: "contact_advanced" }
+  }
+  let conversationId = await getLastConversationId(task.user_id)
   let messageId
   try {
-    messageId = await saveProactiveMessage({
+    ({ messageId, conversationId } = await saveProactiveMessage({
       user_id: task.user_id,
       conversation_id: conversationId,
       content,
-      task: contactReservation?.deliveryTask || task,
+      task,
+      deliveryTaskId: contactReservation?.deliveryTask.id,
+      snapshot: contactHistory,
       metadata: generation.diagnostics
         ? { inactivityGeneration: generation.diagnostics }
         : {},
-    })
+    }))
   } catch (error) {
     if (task.type !== "inactivity_reach_out") throw error
+    if (isProactiveContactBoundary(error)) {
+      await releaseInactivityContact(supabase, contactReservation)
+      return { skipped: true, reason: error.contactStatus }
+    }
     const knownRejected = error.code === "INACTIVITY_QUIET_HOURS" || /^[0-9A-Z]{5}$/.test(String(error.code || ""))
     if (!knownRejected) {
       await updateInactivityContact(supabase, contactReservation, { last_failure: "delivery_outcome_unknown" })
@@ -4317,6 +4296,7 @@ async function checkPendingProactiveTasks() {
       })
       .eq("id", staleTask.id)
       .eq("status", "processing")
+      .eq("updated_at", staleTask.updated_at)
   }
 
   await Promise.all([
@@ -4353,7 +4333,7 @@ async function checkPendingProactiveTasks() {
 
   const { data: pending, error } = await supabase
     .from("xiaoc_proactive_tasks")
-    .select("id,user_id,conversation_id,type,source_type,source_id,status,due_at,reason,payload,created_at")
+    .select("id,user_id,conversation_id,type,source_type,source_id,status,due_at,reason,payload,created_at,updated_at,message_id")
     .eq("status", "pending")
     .lte("due_at", now.toISOString())
     .order("due_at", { ascending: true })
@@ -4429,16 +4409,22 @@ async function checkPendingProactiveTasks() {
     (taskPriority[a.type] ?? 9) - (taskPriority[b.type] ?? 9)
   )
 
-  for (const task of prioritizedPending) {
+  for (const pendingTask of prioritizedPending) {
     const { data: claimed, error: claimError } = await supabase
       .from("xiaoc_proactive_tasks")
       .update({ status: "processing", updated_at: new Date().toISOString() })
-      .eq("id", task.id)
+      .eq("id", pendingTask.id)
       .eq("status", "pending")
-      .select("id")
+      .eq("updated_at", pendingTask.updated_at)
+      .lte("due_at", now.toISOString())
+      .select("updated_at")
       .maybeSingle()
 
     if (claimError || !claimed) continue
+    const task = { ...pendingTask, claimedAt: claimed.updated_at }
+    const updateClaim = values => supabase.from("xiaoc_proactive_tasks")
+      .update(values).eq("id", task.id).eq("status", "processing").eq("updated_at", task.claimedAt)
+      .select("id").maybeSingle()
 
     taskCounts.processed += 1
     taskCounts.by_type[task.type] = (taskCounts.by_type[task.type] || 0) + 1
@@ -4454,96 +4440,93 @@ async function checkPendingProactiveTasks() {
       treeholeResult = result
 
       if (result.deferred) {
-        await supabase
-          .from("xiaoc_proactive_tasks")
-          .update({
-            status: "pending",
-            due_at: result.dueAt,
-            last_error: result.reason,
-            ...(result.payload ? { payload: result.payload } : {}),
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", task.id)
-          .eq("status", "processing")
-        deferred += 1
+        const { data: deferredTask, error: deferError } = await updateClaim({
+          status: "pending",
+          due_at: result.dueAt,
+          last_error: result.reason,
+          ...(result.payload ? { payload: result.payload } : {}),
+          updated_at: new Date().toISOString(),
+        })
+        if (deferError) throw deferError
+        if (deferredTask) deferred += 1
         continue
       }
 
       if (result.skipped) {
-        taskCounts.skipped += 1
-        await supabase
-          .from("xiaoc_proactive_tasks")
-          .update({
-            status: "skipped",
-            last_error: result.reason,
-            ...(result.payload ? { payload: result.payload } : {}),
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", task.id)
-        continue
-      }
-
-      const { error: updateError } = await supabase
-        .from("xiaoc_proactive_tasks")
-        .update({
-          status: "completed",
-          completed_at: new Date().toISOString(),
-          message_id: result.shadowOnly ? null : result.messageId,
-          conversation_id: result.conversationId || task.conversation_id,
+        const { data: skippedTask, error: skipError } = await updateClaim({
+          status: "skipped",
+          last_error: result.reason,
           ...(result.payload ? { payload: result.payload } : {}),
           updated_at: new Date().toISOString(),
         })
-        .eq("id", task.id)
-        .eq("status", "processing")
+        if (skipError) throw skipError
+        if (skippedTask) taskCounts.skipped += 1
+        continue
+      }
+
+      const { data: completedTask, error: updateError } = await updateClaim({
+        status: "completed",
+        completed_at: new Date().toISOString(),
+        message_id: result.shadowOnly ? null : result.messageId,
+        conversation_id: result.conversationId || task.conversation_id,
+        ...(result.payload ? { payload: result.payload } : {}),
+        updated_at: new Date().toISOString(),
+      })
 
       if (updateError) throw updateError
-      completed += 1
+      if (completedTask) completed += 1
 
     } catch (taskError) {
       treeholeError = taskError
+      if (isProactiveContactBoundary(taskError)) {
+        taskCounts.skipped += 1
+        const finished = task.type === PROACTIVE_ATTENTION_WAKEUP_TASK_TYPE
+        await updateClaim({
+          status: finished ? "completed" : "skipped",
+          ...(finished ? { completed_at: new Date().toISOString() } : {}),
+          last_error: taskError.contactStatus,
+          updated_at: new Date().toISOString(),
+        })
+        continue
+      }
       failed += 1
       console.error("xiaoc proactive task failed:", privateErrorFields(taskError))
+      if (isUnknownProactiveDelivery(taskError)) {
+        await updateClaim({ status: "failed", last_error: taskError.code, updated_at: new Date().toISOString() })
+        continue
+      }
       const isEmptyTreeholeGeneration = task.type === "treehole_autonomous_update" &&
         taskError.message === "treehole_generation_returned_no_visible_draft"
       const failurePlan = planBackgroundFailure({
         type: task.type,
         previousAttempts: getPayloadRetryCount(task.payload),
       })
-      await supabase
-        .from("xiaoc_proactive_tasks")
-        .update({
-          status: isEmptyTreeholeGeneration
-            ? "skipped"
-            : failurePlan.status,
-          due_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
-          last_error: privateErrorFields(taskError).diagnostic_code || "proactive_task_failed",
-          ...(!isEmptyTreeholeGeneration ? {
-            payload: {
-              ...(task.payload || {}),
-              background_retry_count: failurePlan.attemptCount,
-              background_retry_limit: failurePlan.retryLimit,
-              background_last_failure: privateErrorFields(taskError).diagnostic_code || "background_task_failed",
-              ...(task.type === PROACTIVE_ATTENTION_WAKEUP_TASK_TYPE ? {
-                proactive_attention_send_attempt_count: failurePlan.attemptCount,
-                proactive_attention_send_last_error: "proactive_task_failed",
-              } : {}),
-              ...(taskError.proactiveAttentionSendDiagnostics ? {
-                proactiveAttentionSend: taskError.proactiveAttentionSendDiagnostics,
-              } : {}),
-            },
-          } : isEmptyTreeholeGeneration ? {
-            payload: {
-              ...(task.payload || {}),
-              treehole_generation_attempted: true,
-              treehole_generation_result: "invalid_or_empty_output",
-              treehole_generation_at: new Date().toISOString(),
-              treehole_generation_retry_suppressed: true,
-            },
-          } : {}),
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", task.id)
-        .eq("status", "processing")
+      await updateClaim({
+        status: isEmptyTreeholeGeneration ? "skipped" : failurePlan.status,
+        due_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+        last_error: privateErrorFields(taskError).diagnostic_code || "proactive_task_failed",
+        payload: {
+          ...(task.payload || {}),
+          ...(isEmptyTreeholeGeneration ? {
+            treehole_generation_attempted: true,
+            treehole_generation_result: "invalid_or_empty_output",
+            treehole_generation_at: new Date().toISOString(),
+            treehole_generation_retry_suppressed: true,
+          } : {
+            background_retry_count: failurePlan.attemptCount,
+            background_retry_limit: failurePlan.retryLimit,
+            background_last_failure: privateErrorFields(taskError).diagnostic_code || "background_task_failed",
+            ...(task.type === PROACTIVE_ATTENTION_WAKEUP_TASK_TYPE ? {
+              proactive_attention_send_attempt_count: failurePlan.attemptCount,
+              proactive_attention_send_last_error: "proactive_task_failed",
+            } : {}),
+            ...(taskError.proactiveAttentionSendDiagnostics ? {
+              proactiveAttentionSend: taskError.proactiveAttentionSendDiagnostics,
+            } : {}),
+          }),
+        },
+        updated_at: new Date().toISOString(),
+      })
     } finally {
       if (treeholeStartedAt) {
         await bestEffortInsertAudit(
@@ -5426,8 +5409,22 @@ async function checkPendingMomentsForXiaoC() {
       if (updateError) throw updateError
       if (finished) completed += 1
     } catch (activityError) {
+      if (isProactiveContactBoundary(activityError)) {
+        const { error: skipError } = await updateClaim({
+          status: "skipped", decision_reason: activityError.contactStatus, updated_at: new Date().toISOString(),
+        })
+        if (skipError) console.error("moment xiaoc activity skip save failed:", privateErrorFields(skipError))
+        continue
+      }
       failed += 1
       console.error("moment xiaoc activity processing failed:", privateErrorFields(activityError))
+      if (isUnknownProactiveDelivery(activityError)) {
+        const { error: saveError } = await updateClaim({
+          status: "failed", decision_reason: activityError.code, updated_at: new Date().toISOString(),
+        })
+        if (saveError) console.error("moment xiaoc activity unknown outcome save failed:", privateErrorFields(saveError))
+        continue
+      }
       const failurePlan = planBackgroundFailure({
         type: "moment_xiaoc_activity",
         previousAttempts,

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import test from "node:test"
+import vm from "node:vm"
+import { commitProactiveContact, isUnknownProactiveDelivery } from "../lib/proactiveContact.js"
 
 import {
   buildContentUpdatePushMessage,
@@ -79,19 +81,41 @@ test("successful Expo ticket is attributed without claiming APNs delivery", asyn
   assert.equal(result.ticket_id, "ticket-1")
 })
 
-test("proactive messages persist before attempting push and duplicate messages do not re-push", () => {
+test("proactive messages persist before attempting push and duplicate or uncertain receipts do not re-push", async () => {
   const source = fs.readFileSync("api/memory.js", "utf8")
-  const section = functionSection(
-    source,
-    "async function saveProactiveMessage",
-    "async function executeMomentPrivateFollowUp",
-  )
-  const insert = section.search(/\.from\(["']messages["']\)\s*\.insert\(/)
-  const duplicateReturn = section.indexOf("return String(existingMessage.id)")
-
-  assertPersistedBeforeNotification(section, "messages", "sendExpoPushMessage(")
-  assert.ok(duplicateReturn >= 0 && duplicateReturn < insert)
-  assert.match(section, /pushNotification:/)
+  const save = functionSection(source, "async function saveProactiveMessage", "async function sendPersistedProactivePush")
+  const calls = []
+  let status = "applied", durable = true
+  const run = vm.runInNewContext(`${save}\nsaveProactiveMessage`, {
+    commitProactiveContact, isUnknownProactiveDelivery, isProactiveQuietHours: () => false,
+    supabase: {
+      async rpc() {
+        calls.push("commit")
+        if (status === "lost") throw new Error("synthetic response loss")
+        return { data: { status, id: "message", conversation_id: "window" } }
+      },
+      from(table) {
+        assert.equal(table, "xiaoc_proactive_tasks")
+        const query = { select: () => query, eq: () => query, maybeSingle: async () => {
+          calls.push("verify-only")
+          return { data: durable ? { message_id: "message", conversation_id: "window" } : null }
+        } }
+        return query
+      },
+    },
+    sendPersistedProactivePush: async ({ messageId }) => calls.push(`push:${messageId}`),
+  })
+  const request = { user_id: "owner", conversation_id: "window", task: { id: 8, type: "weather_shadow_check" },
+    snapshot: { latest_user_id: null, latest_contact_id: null }, content: "synthetic" }
+  assert.equal((await run(request)).messageId, "message")
+  status = "already_applied"
+  assert.equal((await run(request)).messageId, "message")
+  status = "lost"
+  assert.equal((await run(request)).messageId, "message")
+  durable = false
+  await assert.rejects(run(request), { code: "PROACTIVE_CONTACT_OUTCOME_UNKNOWN" })
+  assert.deepEqual(calls, ["commit", "push:message", "commit", "commit", "verify-only", "commit", "verify-only"])
+  assert.match(functionSection(source, "async function sendPersistedProactivePush", "async function executeMomentPrivateFollowUp"), /pushNotification:/)
 })
 
 test("mobile app registers notification taps and preserves delayed Face ID relock", () => {

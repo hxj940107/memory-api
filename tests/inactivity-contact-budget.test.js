@@ -1,6 +1,7 @@
 import test from "node:test"
 import { withoutModelMigration } from "./helpers/model-migration-snapshot.js"
 import assert from "node:assert/strict"
+import { isProactiveContactBoundary } from "../lib/proactiveContact.js"
 import vm from "node:vm"
 import { readFileSync } from "node:fs"
 import { execFileSync } from "node:child_process"
@@ -141,14 +142,23 @@ test("schema supports ledger identity; ledger is never a runnable pending task",
   assert.match(source, /generation = contactReservation\?\.generation \|\|/)
 })
 
-test("approved Persona and inactivity generation stay unchanged", () => {
+test("approved Persona and inactivity generation change only the recent-contact material", () => {
   const baseline = file => execFileSync("git", ["show", `b100ff2:${file}`], { encoding: "utf8" })
   for (const file of ["prompt/system.md", "prompt/relationship.md", "lib/aiConfig.js"]) {
     assert.equal(readFileSync(file, "utf8"), baseline(file))
   }
   const generation = text => text.slice(text.indexOf("async function generateInactivityReachOutMessage("),
     text.indexOf("function parseAutonomousTreeholeDrafts("))
-  assert.equal(generation(readFileSync("api/memory.js", "utf8")), generation(baseline("api/memory.js")))
+  const oldContactBlock = [
+    "最近实际发送过的主动消息（用于避免重复表达意图、措辞、称呼和靠近方式）：",
+    "${recentContext.recentProactiveMessages?.length",
+    '  ? recentContext.recentProactiveMessages.map(item => `- ${item}`).join("\\n")',
+    '  : "暂无"}',
+  ].join("\n")
+  const previous = generation(baseline("api/memory.js"))
+  assert.ok(previous.includes(oldContactBlock))
+  assert.equal(generation(readFileSync("api/memory.js", "utf8")),
+    previous.replace(oldContactBlock, "${formatProactiveContactHistory(recentContext.contactHistory)}"))
   const validation = text => text.slice(text.indexOf("export function validateInactivityGeneration("))
   assert.equal(validation(readFileSync("lib/inactivityGeneration.js", "utf8")), validation(baseline("lib/inactivityGeneration.js")))
 })
@@ -189,6 +199,8 @@ function executor({ reject = false, failure = null, advance = false } = {}) {
     supabase: db, WEATHER_SHADOW_TASK_TYPE: "weather", PROACTIVE_ATTENTION_WAKEUP_TASK_TYPE: "attention", BP1_CACHE_KEEPALIVE_TASK_TYPE: "keepalive",
     isProactiveQuietHours: () => false, validateInactivityReachOutTask: async () => ({ allowed: true }),
     getProactiveMessageCooldown: async () => null, getRecentInactivityContext: async () => ({ messages: [] }),
+    readRecentProactiveContacts: async () => ({ contacts: [], latest_user_id: null, latest_contact_id: null }),
+    isProactiveContactBoundary,
     getInactivitySilenceState: t => getInactivitySilenceState(t, ceiling), planInactivityReconsideration,
     reserveInactivityContact: (c, t) => reserveInactivityContact(c, t, ceiling),
     persistInactivityCandidate: (c, r, g) => persistInactivityCandidate(c, r, g, ceiling),
@@ -197,11 +209,11 @@ function executor({ reject = false, failure = null, advance = false } = {}) {
     generateInactivityReachOutMessage: async () => { generated++; return reject ? declined : good },
     hasConversationAdvancedSinceInactivityAnchor: (_task, latest) => latest.id !== task.payload.silence_anchor_message_id,
     getLastConversationId: async () => task.conversation_id,
-    saveProactiveMessage: async ({ task: delivery }) => {
-      assert.equal(delivery.id, task.id)
+    saveProactiveMessage: async ({ deliveryTaskId }) => {
+      assert.equal(deliveryTaskId, task.id)
       saves++
       if (saves === 1 && failure) throw Object.assign(new Error("fixture delivery failure"), failure)
-      return "saved-message"
+      return { messageId: "saved-message", conversationId: task.conversation_id }
     },
     enqueueNextInactivityReachOutTask: async () => ({ id: "next-task", due_at: "next-due" }),
   })
