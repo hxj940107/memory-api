@@ -1,13 +1,64 @@
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { execFileSync } from "node:child_process"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import test from "node:test"
-import {
+import * as lockedImporter from "../scripts/xiaoc-memory-engine-historical-import.js"
+
+const fixture = mkdtempSync(join(tmpdir(), "xiaoc-synthetic-ombre-"))
+test.after(() => rmSync(fixture, { recursive: true, force: true }))
+const archiveRoot = "ombre-volume-snapshot-2026-09-08"
+const members = join(fixture, archiveRoot, "dynamic", "synthetic")
+mkdirSync(members, { recursive: true })
+const sha = (value) => createHash("sha256").update(value).digest("hex")
+const hashes = new Map()
+const entries = Array.from({ length: 150 }, (_, index) => {
+  const id = index.toString(16).padStart(12, "0")
+  const body = `Synthetic test memory number ${index}.\n`
+  const hash = sha(body)
+  if (index < 6) hashes.set(id, [hash, ["SYNTHETIC_LOW_AUTHORITY"]])
+  writeFileSync(join(members, `${id}.md`), `---\nfixture: true\n---\n${body}`)
+  return {
+    legacy_external_id: id,
+    deterministic_memory_id: lockedImporter.uuidV5(lockedImporter.UUID_NAMESPACE, ["user", "ombre", id].join("\x1f")),
+    relative_path: `dynamic/synthetic/${id}.md`,
+    content_hash: hash,
+    provenance_status: "legacy_unverified",
+    memory_class: "observation",
+    retrieval_tier: index >= 101 ? "disabled" : "shadow_only",
+    classification_reason_codes: ["SYNTHETIC_DISABLED"],
+  }
+})
+const archivePath = join(fixture, "fixture.tar.gz")
+const manifestPath = join(fixture, "fixture.json")
+execFileSync("tar", ["-czf", archivePath, "-C", fixture, archiveRoot], { env: { ...process.env, COPYFILE_DISABLE: "1" } })
+writeFileSync(manifestPath, JSON.stringify({
+  entries, source_archive_sha256: sha(readFileSync(archivePath)), identity: { user_id: "user", source_system: "ombre" },
+}))
+
+// Change only the three immutable source pins of an in-memory copy. The CLI
+// and the shipped importer keep their real archive authorization untouched.
+const importerSource = readFileSync(new URL("../scripts/xiaoc-memory-engine-historical-import.js", import.meta.url), "utf8")
+const fixtureSource = importerSource
+  .replace('"@supabase/supabase-js"', JSON.stringify(import.meta.resolve("@supabase/supabase-js")))
+  .replace("if (process.argv[1] && resolve", "if (false && resolve")
+  .replace(`"${lockedImporter.SOURCE_SHA}"`, JSON.stringify(sha(readFileSync(archivePath))))
+  .replace(`"${lockedImporter.MANIFEST_SHA}"`, JSON.stringify(sha(readFileSync(manifestPath))))
+  .replace(/export const LOW_ALLOWLIST = new Map\(\[[\s\S]+?\]\)/,
+    `export const LOW_ALLOWLIST = new Map(${JSON.stringify([...hashes])})`)
+const {
   LOW_ALLOWLIST, MANIFEST_SHA, SOURCE_SHA, applyPlan, artifactFor, assertWriteAuthorization,
   buildPlan, classificationDigest, executionOrderDigest, parseArgs,
-} from "../scripts/xiaoc-memory-engine-historical-import.js"
+} = await import(`data:text/javascript;base64,${Buffer.from(fixtureSource).toString("base64")}`)
 
-const archivePath = "/Users/hxj/XiaoC-Backups/ombre-volume-snapshot-2026-09-08.tar.gz"
-const manifestPath = new URL("../tmp/xiaoc-memory-engine-m2c-manifest.json", import.meta.url).pathname
+test("the packaged importer rejects a synthesized archive before planning", () => {
+  assert.throws(() => lockedImporter.buildPlan({ archivePath, manifestPath }), /SOURCE_SHA_MISMATCH/)
+  assert.throws(() => lockedImporter.assertWriteAuthorization({ mode: "apply", confirmSourceSha: SOURCE_SHA }),
+    /CONFIRM_SOURCE_SHA_REQUIRED/)
+})
+
 let cached
 const result = () => (cached ||= buildPlan({ archivePath, manifestPath }))
 
@@ -20,7 +71,7 @@ test("default mode is dry-run and writes require the exact second authorization"
   assert.throws(() => parseArgs(["--dry-run", "--apply"]), /CONFLICTING_MODES/)
 })
 
-test("locked real source produces the exact 150-row plan and fixed classification", () => {
+test("locked synthetic source produces the 150-row plan and fixed classification", () => {
   const value = result()
   assert.equal(value.plan.length, 150)
   assert.deepEqual(value.counts, { active_legacy: 0, low_authority: 6, shadow_only: 95, disabled: 49 })

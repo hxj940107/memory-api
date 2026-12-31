@@ -1,3 +1,4 @@
+import { privateErrorFields } from "../lib/privateDiagnostics.js"
 import { createClient } from "@supabase/supabase-js"
 import { judgeMemory } from "../lib/memoryJudge.js"
 import { requireRequestIdentity } from "../lib/requestIdentity.js"
@@ -51,10 +52,10 @@ export default async function handler(req, res) {
     })
 
   if (error) {
-    console.error(error)
+    console.error(privateErrorFields(error))
     return res.status(500).json({
       saved: false,
-      error: error.message
+      error: "add_memory_request_failed"
     })
   }
 

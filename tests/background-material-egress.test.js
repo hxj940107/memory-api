@@ -1,3 +1,4 @@
+import { MOMENT_ALBUM_SCAN_LIMIT, selectMomentAlbumAssets } from "../lib/momentAlbumSelection.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import vm from "node:vm"
@@ -59,7 +60,8 @@ test("consideration keeps material eligibility, image description, provenance, m
     const client = queryFixture({ messages, moment_autonomous_state: [{ user_id: "user", next_consider_at: due ? "2026-10-08T06:00:00Z" : "2026-10-09T00:00:00Z" }], moment_entries: [], moment_candidates: [], album_assets: [] })
     const captured = { prompts: [], stateUpdates: [] }
     const fn = vm.runInNewContext(`${body("checkAutonomousMomentConsideration", "async function checkPendingMomentCandidates", legacy)}\ncheckAutonomousMomentConsideration`, context(client, {
-      APP_USER: { defaultUserId: "user" }, CONTEXT_BUDGET, MOMENT_MATERIAL_FETCH_LIMIT, MOMENT_MATERIAL_RETENTION_HOURS,
+      APP_USER: { defaultUserId: "user" }, systemPrompt: "synthetic persona", CONTEXT_BUDGET, MOMENT_MATERIAL_FETCH_LIMIT, MOMENT_MATERIAL_RETENTION_HOURS,
+      MOMENT_ALBUM_SCAN_LIMIT, selectMomentAlbumAssets, sharedAlbumQuery: (client, owner) => client.from("album_assets").select("*").eq("user_id", owner),
       isMomentQuietHours: () => false, assignMomentMaterialAliases, selectRetainedMomentMaterials, buildAlbumMomentMaterials, formatMomentMaterialsForPrompt,
       formatAutonomousMomentEnvironment: () => "same time", formatRecentAutonomousMomentThemes: () => "same history", buildAutonomousMomentPrompt: options => options,
       callSmallLLM: async prompt => { captured.prompts.push(prompt); return JSON.stringify({ shouldPost: false }) },

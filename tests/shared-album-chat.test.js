@@ -108,7 +108,7 @@ test("explicit album request forces dispatch and tool results reach existing fol
   assert.ok(code.includes('mainChatOptions.tool_choice = { type: "function", function: { name: "shared_album" } }'))
   assert.ok(code.includes('tool_call_id: call.id, content: JSON.stringify(result)'))
   assert.ok(code.includes('albumMessages = [...albumMessages, rawMessage, ...results]'))
-  assert.ok(code.includes('callLLM(albumMessages, selectedChatModel'))
+  assert.ok(code.includes('callChatModel(albumMessages, selectedChatModel'))
   assert.equal((code.match(/maybeCreateMoment\(\{/g) || []).length, 2) // declaration + sole dispatch
 })
 

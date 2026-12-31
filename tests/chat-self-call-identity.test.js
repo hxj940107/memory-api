@@ -79,12 +79,12 @@ test("legacy app-token compatibility remains available for the existing fallback
   assert.equal(headers.Authorization, undefined)
 })
 
-test("chat explicitly propagates the verified self-call headers to both messages and summary", () => {
+test("chat explicitly propagates the verified self-call headers to summary and scopes direct turn RPCs", () => {
   const source = fs.readFileSync("api/chat.js", "utf8")
 
-  assert.match(source, /if \(!await requireRequestIdentity\(req, res\)\) return\s+try \{\s+const selfCallHeaders = authenticatedSelfCallHeaders\(req\)/)
-  assert.match(source, /saveUserMessage\([\s\S]*?userVoice,\s+selfCallHeaders,\s*\)/)
-  assert.match(source, /const assistantMessageId = await saveMessage\([\s\S]*?selfCallHeaders,\s*\)/)
+  assert.match(source, /if \(!await requireRequestIdentity\(req, res\)\) return[\s\S]*?const selfCallHeaders = authenticatedSelfCallHeaders\(req\)/)
+  assert.match(source, /req.identity.legacyUserId !== user_id/)
+  assert.match(source, /turnKey = \{ userId: user_id, conversationId: cid, clientMessageId: normalizedClientMessageId \}/)
   assert.match(source, /`\$\{process\.env\.BASE_URL\}\/api\/update-summary`[\s\S]*?"Content-Type": "application\/json",\s+\.\.\.selfCallHeaders/)
 
   assert.doesNotMatch(source, /Authorization:\s*[^\n]*(authUserId|user_uuid|user_id)/)

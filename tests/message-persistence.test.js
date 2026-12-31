@@ -67,32 +67,23 @@ test("failed or malformed user persistence stops before model execution", () => 
   )
 })
 
-test("api chat returns the validated saveMessage string as assistant_message_id", () => {
+test("assistant reply id comes from the atomic commit before post-chat work", () => {
   const source = fs.readFileSync("api/chat.js", "utf8")
-  const saveStart = source.indexOf("async function saveMessage")
-  const continuityStart = source.indexOf("async function getLatestConversationContinuity")
-  const saveSource = source.slice(saveStart, continuityStart)
-
-  assert.match(saveSource, /return requireSavedMessageId\(\{/)
-  assert.doesNotMatch(saveSource, /return data\?\.data\?\.\[0\]/)
+  const completion = source.indexOf('const completion = await transitionChatTurn(supabase, turnKey, "complete"')
+  const push = source.indexOf("waitUntil(sendNormalChatPush(", completion)
+  assert.ok(completion >= 0 && push > completion)
+  assert.match(source.slice(completion, push), /completion.state !== "completed" \|\| !completion.assistant_message_id/)
+  assert.match(source, /const assistantMessageId = completion.assistant_message_id/)
   assert.match(source, /assistant_message_id: assistantMessageId/)
 })
 
-test("chat requires a persisted user message id before loading history or calling the model", () => {
+test("chat requires an acquired user turn before loading history or calling the model", () => {
   const source = fs.readFileSync("api/chat.js", "utf8")
-  const saveUserStart = source.indexOf("async function saveUserMessage")
-  const findExistingStart = source.indexOf("async function findExistingClientTurn")
-  const saveUserSource = source.slice(saveUserStart, findExistingStart)
-  const userSave = source.indexOf("const userMessageId = await saveUserMessage(")
-  const historyLoad = source.indexOf("const [historyCandidates, completedUserTurnsResult] = await Promise.all([")
-  const modelCall = source.indexOf("let llm = await callLLM(messages, selectedChatModel")
-
-  assert.match(saveUserSource, /return requireSavedMessageId\(\{/)
-  assert.match(saveUserSource, /role: "user"/)
-  assert.ok(userSave >= 0)
-  assert.ok(historyLoad > userSave)
-  assert.ok(modelCall > userSave)
-  assert.doesNotMatch(saveUserSource, /return data\?\.data\?\.\[0\]\?\.id \|\| null/)
-  assert.match(source, /e\?\.code === "message_persistence_failed"/)
-  assert.match(source, /code: "message_persistence_failed"/)
+  const claim = source.indexOf("const turn = await transitionChatTurn(")
+  const userSave = source.indexOf("const userMessageId = turn.user_message_id")
+  const history = source.indexOf("const [historyCandidates, completedUserTurnsResult] = await Promise.all([")
+  const model = source.indexOf("let llm = await callChatModel(messages, selectedChatModel")
+  assert.ok(claim >= 0 && userSave > claim && history > userSave && model > history)
+  assert.match(source.slice(claim, userSave), /if \(!turn.lease_id\) \{[\s\S]*return respondChatTurnState/)
+  assert.match(source, /await beginExternalWork\(\)\s*return callLLM/)
 })

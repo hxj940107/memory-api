@@ -1,3 +1,4 @@
+import { privateErrorFields } from "../lib/privateDiagnostics.js"
 import { createClient } from "@supabase/supabase-js"
 import { requireRequestIdentity } from "../lib/requestIdentity.js"
 import { ACTIVITY_UPLOAD_ACTION, handleDeviceActivityUpload } from "../lib/deviceActivityUpload.js"
@@ -81,8 +82,7 @@ async function patchClientPreferences(userId, patch) {
   if (!error) return data || {}
 
   console.error("CLIENT_PREFERENCES_RPC_FALLBACK", {
-    code: String(error.code || "unknown"),
-    message: String(error.message || "rpc failed").slice(0, 240),
+    ...privateErrorFields(error),
   })
 
   // Preserve atomic field patches if Production RPC is temporarily unavailable.
@@ -216,7 +216,7 @@ export default async function handler(req, res) {
             balance: null,
             total_credits: null,
             total_usage: null,
-            error: rawCredits?.error?.message || "OpenRouter credits unavailable"
+            error: "openrouter_credits_unavailable"
           })
         }
 
@@ -241,7 +241,7 @@ export default async function handler(req, res) {
           balance: null,
           total_credits: null,
           total_usage: null,
-          error: error.message
+          error: "user_state_request_failed"
         })
       }
     }
@@ -256,7 +256,7 @@ export default async function handler(req, res) {
         .gte("created_at", since)
         .order("created_at", { ascending: false })
         .limit(240)
-      if (recentResult.error) return res.status(500).json({ error: recentResult.error.message })
+      if (recentResult.error) return res.status(500).json({ error: "user_state_request_failed" })
       const records = (recentResult.data || []).map(normalizeUsageRecord).filter(Boolean)
       const latest = records[0] || null
       const knownCosts = records.filter(record => record.costUsd !== null)
@@ -288,7 +288,7 @@ export default async function handler(req, res) {
           .limit(2000),
         fetchMiniMaxAccountBalance().catch(() => null),
       ])
-      if (result.error) return res.status(500).json({ error: result.error.message })
+      if (result.error) return res.status(500).json({ error: "user_state_request_failed" })
 
       return res.status(200).json({
         currency: "CNY",
@@ -309,7 +309,7 @@ export default async function handler(req, res) {
       if (error?.code === "42703") {
         return res.status(200).json({ preferences: {}, schema_ready: false })
       }
-      if (error) return res.status(500).json({ error: error.message })
+      if (error) return res.status(500).json({ error: "user_state_request_failed" })
       const preferences = data?.client_preferences || {}
       const { favorites: _favorites, ...clientPreferences } = preferences
       const signedImages = await signPreferenceImages(clientPreferences)
@@ -334,7 +334,7 @@ export default async function handler(req, res) {
         .maybeSingle()
 
       if (error && error.code !== "42703") {
-        return res.status(500).json({ error: error.message })
+        return res.status(500).json({ error: "user_state_request_failed" })
       }
 
       return res.status(200).json({
@@ -354,7 +354,7 @@ export default async function handler(req, res) {
       if (error?.code === "42703") {
         return res.status(200).json({ enabled: false, preview_enabled: true, schema_ready: false })
       }
-      if (error) return res.status(500).json({ error: error.message })
+      if (error) return res.status(500).json({ error: "user_state_request_failed" })
 
       return res.status(200).json({
         enabled: data?.push_notifications_enabled === true,
@@ -425,7 +425,7 @@ export default async function handler(req, res) {
           .single()
 
         if (error) {
-          return res.status(500).json({ error: error.message })
+          return res.status(500).json({ error: "user_state_request_failed" })
         }
 
         return res.status(200).json({
@@ -458,7 +458,7 @@ export default async function handler(req, res) {
           })
           .eq("user_id", user_id)
 
-        if (error) return res.status(500).json({ error: error.message })
+        if (error) return res.status(500).json({ error: "user_state_request_failed" })
         return res.status(200).json({
           enabled,
           preview_enabled: previewEnabled,
@@ -484,7 +484,7 @@ export default async function handler(req, res) {
 
       if (error) {
         return res.status(500).json({
-          error: error.message
+          error: "user_state_request_failed"
         })
       }
 
@@ -518,7 +518,7 @@ export default async function handler(req, res) {
   } catch (err) {
 
     return res.status(500).json({
-      error: err.message
+      error: "user_state_request_failed"
     })
 
   }

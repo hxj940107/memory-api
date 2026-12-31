@@ -73,7 +73,8 @@ test("distinguishes malformed Moment model output from a model decline", () => {
 
   assert.equal(malformed.parseFailed, true)
   assert.equal(malformed.shouldPost, null)
-  assert.match(malformed.errorSummary, /Unexpected token|JSON/)
+  assert.ok(malformed.outputChars > 0)
+  assert.equal(malformed.errorSummary, undefined)
   assert.equal(declined.parseFailed, false)
   assert.equal(declined.shouldPost, false)
 })

@@ -1,3 +1,7 @@
+import { randomUUID } from "node:crypto"
+import { buildChatUserMetadata, chatTurnStatusBody, isConfirmedProviderRejection, respondChatTurnState, transitionChatTurn } from "../lib/chatTurnDelivery.js"
+import { recordLastConversation } from "../lib/lastConversationState.js"
+import { privateErrorFields, providerHttpError } from "../lib/privateDiagnostics.js"
 import { commitSharedWorkingContext, mergeMessageMetadata } from "../lib/conversationPersistence.js"
 import { isMomentSourceGrounded, isMomentImageGrounded } from "../lib/momentNarration.js"
 import { isAlbumTopicRelevant } from "../lib/sharedAlbumIntent.js"
@@ -62,11 +66,11 @@ import {
   judgeMemory,
 } from "../lib/memoryJudge.js"
 import { normalizeAssistantOutput } from "../lib/assistantOutput.js"
-import { formatUserVoiceForPrompt, normalizeUserVoiceAsset } from "../lib/userVoice.js"
+import { formatUserVoiceForPrompt } from "../lib/userVoice.js"
 import { runXiaoCMemoryShadowRead } from "../lib/xiaocMemoryShadowRead.js"
 import { runXiaoCMemoryNativeCapture } from "../lib/xiaocMemoryNativeCapture.js"
 import { writeXiaoCMemoryCaptureStageAudit } from "../lib/xiaocMemoryObservationAudit.js"
-import { createXiaoCMemoryEmbeddingProvider } from "../lib/xiaocMemoryEmbedding.js"
+import { createXiaoCMemoryEmbeddingProvider, safeEmbeddingErrorCode } from "../lib/xiaocMemoryEmbedding.js"
 import {
   assertOmbreAuthority,
   getMemoryAuthorityMode,
@@ -152,7 +156,6 @@ import {
   planProactiveAttentionWakeup,
 } from "../lib/proactiveAttentionScheduler.js"
 import { parseActiveContextJudgeOutput } from "../lib/activeContextJudgeOutput.js"
-import { requireSavedMessageId } from "../lib/messagePersistence.js"
 import {
   buildProactiveJudgeTimeAuthority,
   normalizeProactiveEventWindow,
@@ -321,7 +324,7 @@ async function judgeActiveConversationContext({
         status: "skipped_no_message",
         parse_failed: false,
         error_code: null,
-        raw_output_summary: null,
+        raw_output_chars: null,
       },
     }
   }
@@ -535,7 +538,7 @@ async function updateActiveConversationContext({
     status: "not_evaluated",
     parse_failed: false,
     error_code: null,
-    raw_output_summary: null,
+    raw_output_chars: null,
   }
   const judgePrefilter = evaluateJudgePrefilterShadow({
     message,
@@ -601,7 +604,7 @@ async function updateActiveConversationContext({
         expected_window: { start: null, end: null },
         attention_status: null,
         error_code: judgeDiagnostics.error_code,
-        raw_output_summary: judgeDiagnostics.raw_output_summary,
+        raw_output_chars: judgeDiagnostics.raw_output_chars,
       }
     }
     judgePrefilterDiagnostics = completeJudgePrefilterShadow({
@@ -611,12 +614,12 @@ async function updateActiveConversationContext({
       mergeDiagnostics: proactiveMergeDiagnostics,
     })
   } catch (err) {
-    console.error("active conversation context judge failed:", err)
+    console.error("active conversation context judge failed:", privateErrorFields(err))
     judgeDiagnostics = {
       status: "judge_failed",
       parse_failed: false,
       error_code: "judge_request_failed",
-      raw_output_summary: String(err?.message || err || "").slice(0, 280),
+      ...privateErrorFields(err),
     }
     proactiveMergeDiagnostics = {
       event_id: null,
@@ -723,7 +726,7 @@ async function updateActiveConversationContext({
         } catch (scheduleError) {
           scheduling.scheduled = false
           scheduling.reason = "schedule_persist_failed"
-          scheduling.error = String(scheduleError?.message || scheduleError || "").slice(0, 180)
+          scheduling.diagnostic_code = privateErrorFields(scheduleError).diagnostic_code || null
         }
         schedulingDiagnostics.push(scheduling)
       }
@@ -741,7 +744,7 @@ async function updateActiveConversationContext({
         }
       )
     } catch (err) {
-      console.error("active conversation context save failed:", err)
+      console.error("active conversation context save failed:", privateErrorFields(err))
     }
   }
 
@@ -919,41 +922,6 @@ async function enqueueBp1CacheKeepalive({
   return data
 }
 
-// --------------------
-// Save Message
-// --------------------
-async function saveMessage(
-  user_id,
-  role,
-  content,
-  conversation_id,
-  metadata = {},
-  selfCallHeaders = {},
-) {
-  const res = await fetch(`${process.env.BASE_URL}/api/add-message`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...selfCallHeaders,
-    },
-    body: JSON.stringify({
-      user_id,
-      role,
-      content,
-      conversation_id,
-      metadata,
-    })
-  })
-
-  const data = await res.json().catch(() => null)
-  return requireSavedMessageId({
-    ok: res.ok,
-    status: res.status,
-    payload: data,
-    role,
-  })
-}
-
 async function sendNormalChatPush({
   user_id,
   conversation_id,
@@ -1054,95 +1022,6 @@ async function saveActiveConversationContext(userId, conversationId, messageId, 
       } : {}),
     },
   })
-}
-
-async function saveUserMessage(
-  user_id,
-  content,
-  conversation_id,
-  clientMessageId = "",
-  imageUrls = [],
-  imageKinds = [],
-  fileInfo = null,
-  userVoice = null,
-  selfCallHeaders = {},
-) {
-  const metadata = {}
-
-  if (clientMessageId) {
-    metadata.clientMessageId = clientMessageId
-  }
-
-  if (imageUrls.length > 0) {
-    metadata.imageUrl = imageUrls[0]
-    metadata.imageUrls = imageUrls
-    metadata.imageKinds = imageKinds
-  }
-
-  if (fileInfo?.fileName) {
-    metadata.fileName = fileInfo.fileName
-    metadata.fileMimeType = fileInfo.fileMimeType || null
-    metadata.fileSize = fileInfo.fileSize || null
-  }
-
-  const normalizedUserVoice = normalizeUserVoiceAsset(userVoice)
-  if (normalizedUserVoice) metadata.userVoice = normalizedUserVoice
-
-  const res = await fetch(`${process.env.BASE_URL}/api/add-message`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...selfCallHeaders,
-    },
-    body: JSON.stringify({
-      user_id,
-      role: "user",
-      content,
-      conversation_id,
-      metadata
-    })
-  })
-
-  const data = await res.json().catch(() => null)
-  return requireSavedMessageId({
-    ok: res.ok,
-    status: res.status,
-    payload: data,
-    role: "user",
-  })
-}
-
-async function findExistingClientTurn(user_id, conversation_id, clientMessageId) {
-  if (!clientMessageId) return null
-
-  const { data: userMessage, error: userError } = await supabase
-    .from("messages")
-    .select("id, content, created_at")
-    .eq("user_id", user_id)
-    .eq("conversation_id", conversation_id)
-    .eq("role", "user")
-    .contains("metadata", { clientMessageId })
-    .order("created_at", { ascending: true })
-    .limit(1)
-    .maybeSingle()
-
-  if (userError) throw userError
-  if (!userMessage) return null
-
-  const { data: assistantMessage, error: assistantError } = await supabase
-    .from("messages")
-    .select("id, content, metadata, created_at")
-    .eq("user_id", user_id)
-    .eq("conversation_id", conversation_id)
-    .eq("role", "assistant")
-    .contains("metadata", { replyToUserMessageId: userMessage.id })
-    .order("created_at", { ascending: true })
-    .limit(1)
-    .maybeSingle()
-
-  if (assistantError) throw assistantError
-
-  return { userMessage, assistantMessage: assistantMessage || null }
 }
 
 // --------------------
@@ -1296,7 +1175,7 @@ async function getStableMemories(user_id) {
 
   if (error || !data) {
     if (error) {
-      console.error("stable memory load failed:", error)
+      console.error("stable memory load failed:", privateErrorFields(error))
     }
 
     return []
@@ -1345,7 +1224,7 @@ async function getMemorySmart(
 ) {
   assertOmbreAuthority(options.authorityMode ?? getMemoryAuthorityMode())
   console.log("CONVERSATION ID:", conversation_id);
-  console.log("CACHE KEYS:", [...memorySearchCache.keys()]);
+  console.log("MEMORY CACHE SIZE:", memorySearchCache.size);
 
   const key = `${user_id}`;
   const memorySearchQuery = buildMemorySearchQuery(history, message)
@@ -1441,7 +1320,7 @@ async function getMemorySmart(
 
       console.error(
         "pin memory failed:",
-        err
+        privateErrorFields(err)
       );
 
     }
@@ -1488,10 +1367,7 @@ async function getMemorySmart(
 
     try {
 
-      console.log(
-        "DYNAMIC QUERY:",
-        memorySearchQuery
-      );
+      console.log("DYNAMIC QUERY LENGTH:", memorySearchQuery.length)
 
 
       const searchRes = await fetch(
@@ -1514,10 +1390,7 @@ async function getMemorySmart(
       const searchTxt = await searchRes.text();
 
 
-      console.log(
-        "SEARCH RESULT:",
-        JSON.stringify(searchTxt)
-      );
+      console.log("MEMORY SEARCH RESULT LENGTH:", searchTxt.length)
 
 
       if (searchRes.ok && searchTxt) {
@@ -1561,10 +1434,7 @@ async function getMemorySmart(
         );
 
 
-        console.log(
-          "CACHE SAVED:",
-          dynamicCacheKey
-        );
+        console.log("MEMORY SEARCH CACHE SAVED")
 
       }
 
@@ -1573,7 +1443,7 @@ async function getMemorySmart(
 
       console.error(
         "dynamic memory failed:",
-        err
+        privateErrorFields(err)
       );
 
     }
@@ -1581,16 +1451,10 @@ async function getMemorySmart(
   }
 
 
-  console.log(
-    "PIN MEMORY:",
-    pinMemory
-  );
+  console.log("PIN MEMORY COUNT:", pinMemory.length)
 
 
-  console.log(
-    "DYNAMIC MEMORY:",
-    dynamicMemory
-  );
+  console.log("DYNAMIC MEMORY COUNT:", dynamicMemory.length)
 
 
   console.log(
@@ -2007,7 +1871,7 @@ async function getRecentXiaoCMoments(user_id) {
     .limit(CONTEXT_BUDGET.momentRecentEntries)
 
   if (error) {
-    console.error("RECENT MOMENT HISTORY LOAD FAILED:", error)
+    console.error("RECENT MOMENT HISTORY LOAD FAILED:", privateErrorFields(error))
     return []
   }
 
@@ -2081,12 +1945,12 @@ async function getAvailableMomentImages(user_id, selectedAlbum = null, sceneCont
   const { data, error } = momentResult
 
   if (error) {
-    console.error("MOMENT IMAGE HISTORY LOAD FAILED:", error)
+    console.error("MOMENT IMAGE HISTORY LOAD FAILED:", privateErrorFields(error))
     return MOMENT_IMAGE_LIBRARY
   }
 
   if (albumResult.error && albumResult.error.code !== "42P01") {
-    console.error("MOMENT ALBUM LOAD FAILED:", albumResult.error)
+    console.error("MOMENT ALBUM LOAD FAILED:", privateErrorFields(albumResult.error))
   }
 
   const recentLibraryIds = new Set()
@@ -2192,7 +2056,7 @@ async function markMomentAlbumImageUsed(user_id, imageKey) {
       .eq("user_id", user_id)
       .eq("id", albumAssetId)
   } catch (error) {
-    console.error("MOMENT ALBUM USAGE UPDATE FAILED:", error)
+    console.error("MOMENT ALBUM USAGE UPDATE FAILED:", privateErrorFields(error))
   }
 }
 
@@ -2597,6 +2461,7 @@ ${isManualMomentRequest ? "她明确让小C发一条朋友圈。" : "自然低�
     })
     const candidate = parseMomentCandidate(result.reply)
     const requestedImageId = candidate.image
+    const auditedImageId = availableMomentImages.some(image => image.id === requestedImageId) ? requestedImageId : null
     const admission = getMomentCandidateAdmission(candidate, {
       manual: isManualMomentRequest,
     })
@@ -2607,7 +2472,7 @@ ${isManualMomentRequest ? "她明确让小C发一条朋友圈。" : "自然低�
       textLength: candidate.text?.length || 0,
       requestedImage: Boolean(candidate.image),
       priority: candidate.priority,
-      proposedSourceMessageId: candidate.sourceMessageId,
+      proposedSourcePresent: Boolean(candidate.sourceMessageId),
       coverage: candidate.coverage,
       motivation: candidate.motivation,
       audienceFit: candidate.audienceFit,
@@ -2618,14 +2483,14 @@ ${isManualMomentRequest ? "她明确让小C发一条朋友圈。" : "自然低�
     })
 
     if (candidate.parseFailed) {
-      console.error("MOMENT JSON PARSE FAILED:", candidate.errorSummary)
+      console.error("MOMENT JSON PARSE FAILED", { output_chars: candidate.outputChars })
       await updateMomentAudit(auditId, {
         status: "failed",
         model_should_post: null,
         requested_image_id: null,
         image_validation_result: null,
         image_resolution_result: "not_applicable",
-        skip_reason: String(candidate.errorSummary || "Moment model output was not valid JSON").slice(0, 500),
+        skip_reason: "model_output_parse_failed",
         error_code: "model_output_parse_failed",
         outcome: "failed",
         completed_at: new Date().toISOString(),
@@ -2636,7 +2501,7 @@ ${isManualMomentRequest ? "她明确让小C发一条朋友圈。" : "自然低�
     if (!admission.admitted || !candidate.text) {
       await completeMomentAudit(auditId, {
         model_should_post: candidate.shouldPost,
-        requested_image_id: requestedImageId,
+        requested_image_id: auditedImageId,
         image_validation_result: requestedImageId ? null : "not_requested",
         image_resolution_result: "not_applicable",
         skip_reason: admission.admitted ? "missing_text" : admission.reason,
@@ -2654,12 +2519,12 @@ ${isManualMomentRequest ? "她明确让小C发一条朋友圈。" : "自然低�
 
     if (!selectedSource) {
       console.log("MOMENT CHECK SKIPPED: invalid source provenance", {
-        proposedSourceMessageId: candidate.sourceMessageId,
+        proposedSourcePresent: Boolean(candidate.sourceMessageId),
         availableSourceAliases: sourceMaterials.map(item => item.alias),
       })
       await completeMomentAudit(auditId, {
         model_should_post: true,
-        requested_image_id: requestedImageId,
+        requested_image_id: auditedImageId,
         skip_reason: "invalid_source_provenance",
         outcome: "candidate_rejected",
       })
@@ -2669,7 +2534,7 @@ ${isManualMomentRequest ? "她明确让小C发一条朋友圈。" : "自然低�
     if (candidate.narrativePermission !== selectedSource.narrativePermission) {
       await completeMomentAudit(auditId, {
         model_should_post: true,
-        requested_image_id: requestedImageId,
+        requested_image_id: auditedImageId,
         skip_reason: "narrative_permission_mismatch",
         outcome: "candidate_rejected",
       })
@@ -2678,7 +2543,7 @@ ${isManualMomentRequest ? "她明确让小C发一条朋友圈。" : "自然低�
     if (candidate.materialScope !== (selectedAlbum && getAlbumNarrativePermission(selectedAlbum) !== "shared_life" ? "xiaoc_independent" : "shared_life")) {
       await completeMomentAudit(auditId, {
         model_should_post: true,
-        requested_image_id: requestedImageId,
+        requested_image_id: auditedImageId,
         skip_reason: "material_scope_mismatch",
         outcome: "candidate_rejected",
       })
@@ -2710,7 +2575,7 @@ ${isManualMomentRequest ? "她明确让小C发一条朋友圈。" : "自然低�
         })
         await completeMomentAudit(auditId, {
           model_should_post: true,
-          requested_image_id: requestedImageId,
+          requested_image_id: auditedImageId,
           skip_reason: "publish_perspective_mismatch",
           outcome: "candidate_rejected",
         })
@@ -2734,7 +2599,7 @@ ${isManualMomentRequest ? "她明确让小C发一条朋友圈。" : "自然低�
 
     await updateMomentAudit(auditId, {
       model_should_post: true,
-      requested_image_id: requestedImageId,
+      requested_image_id: auditedImageId,
     })
 
     if (isInvalidMomentText(candidate.text)) {
@@ -2894,7 +2759,7 @@ ${isManualMomentRequest ? "她明确让小C发一条朋友圈。" : "自然低�
           completed_at: new Date().toISOString(),
         })
       } catch (auditError) {
-        console.error("MOMENT AUDIT UPDATE FAILED:", auditError)
+        console.error("MOMENT AUDIT UPDATE FAILED:", privateErrorFields(auditError))
       }
     }
 
@@ -2997,7 +2862,7 @@ async function searchWeb(query, { automatic = false } = {}) {
 
   } catch (err) {
 
-    console.error("Web Search Error:", err);
+    console.error("Web Search Error:", privateErrorFields(err));
 
     return "";
 
@@ -3027,19 +2892,14 @@ async function callLLM(messages, model = AI_MODELS.chat, options = {}) {
     }
   )
 
+  if (!res.ok) throw providerHttpError(res.status)
   const data = await res.json()
-
-  if (!res.ok) {
-    throw new Error(
-      data?.error?.message ||
-      data?.message ||
-      `OpenRouter request failed: ${res.status}`
-    )
-  }
+  const choice = data?.choices?.[0]
+  if (!choice?.message) throw new Error("Chat provider returned no completion")
 
   return {
-    reply: normalizeAssistantOutput(data?.choices?.[0]?.message) || "...",
-    finishReason: data?.choices?.[0]?.finish_reason || null,
+    reply: normalizeAssistantOutput(choice.message) || "...",
+    finishReason: choice.finish_reason || null,
     usage: data?.usage || {},
     raw: data
   }
@@ -3131,7 +2991,13 @@ async function maybeUpdateBoundSharedContext({
 // --------------------
 export default async function handler(req, res) {
   if (!await requireRequestIdentity(req, res)) return
+  let turnKey
+  let lease
+  let paidOperations = 0
+  let committed = false
   try {
+    const isStatusRequest = req.method === "GET" && req.query?.action === "turn_status"
+    if (req.method !== "POST" && !isStatusRequest) return res.status(405).json({ error: "method_not_allowed" })
     const selfCallHeaders = authenticatedSelfCallHeaders(req)
     const memoryAuthorityMode = getMemoryAuthorityMode(process.env)
     const ownedFreshEmpty = isOwnedFreshEmptyMode(memoryAuthorityMode)
@@ -3143,47 +3009,11 @@ export default async function handler(req, res) {
     const memoryEmbeddingProvider = isXiaoCMemorySemanticRetrievalEnabled(process.env)
       ? createXiaoCMemoryEmbeddingProvider({ env: process.env })
       : null
-    if (req.method !== "POST") {
-      return res.status(405).json({ error: "Only POST" })
-    }
-
-    const { 
-      user_id = APP_USER.defaultUserId, 
-      message, 
-      conversation_id,
-      imageUrl,
-      imageUrls,
-      imageKinds,
-      client_message_id,
-      fileName,
-      fileText,
-      fileMimeType,
-      fileSize,
-      userVoice,
-      model
-    } = req.body
-
+    const {
+      user_id = APP_USER.defaultUserId, conversation_id, client_message_id, model,
+    } = (isStatusRequest ? req.query : req.body) || {}
     const cid = conversation_id || `chat_${Date.now()}`
-    const requestSourceMode = isRealAlbumRequest(message) ? "real_album_source" : "ordinary"
-    const generatedFileRequest = parseGeneratedFileRequest(message)
-    const diaryTriggerAt = new Date()
-    const selectedChatModel = normalizeChatModel(model)
-    const normalizedImageUrls = Array.isArray(imageUrls)
-      ? imageUrls.slice(0, 4).filter(Boolean)
-      : imageUrl
-        ? [imageUrl]
-        : []
-    const normalizedImageKinds = normalizeImageKinds(
-      imageKinds,
-      normalizedImageUrls.length
-    )
-    const normalizedClientMessageId = trimText(
-      String(client_message_id || "").trim(),
-      160
-    )
-    const normalizedFileName = trimText(String(fileName || "").trim(), 160)
-    const normalizedFileText = trimText(String(fileText || "").trim(), 12000)
-    const hasFileText = Boolean(normalizedFileName && normalizedFileText)
+    const requestedChatModel = normalizeChatModel(model)
 
     if (req.body?.action === BP1_CACHE_KEEPALIVE_TASK_TYPE) {
       if (req.identity?.actorType !== "cron") {
@@ -3209,73 +3039,109 @@ export default async function handler(req, res) {
       })
       const keepalive = await callLLM(
         [stableMessage, buildBp1CacheKeepaliveSuffix()],
-        selectedChatModel,
+        requestedChatModel,
         { max_tokens: 1, temperature: 0, session_id: cid },
       )
       console.log("BP1 CACHE KEEPALIVE:", {
         conversation_id: cid,
-        model: selectedChatModel,
+        model: requestedChatModel,
         ...buildPromptCacheUsageLog(keepalive.usage),
       })
       return res.status(200).json({ success: true })
     }
 
-    const existingClientTurn = await findExistingClientTurn(
-      user_id,
-      cid,
-      normalizedClientMessageId
-    )
+    if (req.identity?.actorType !== "authenticated_user" || req.identity.legacyUserId !== user_id) {
+      return res.status(403).json({ error: "private_chat_owner_required" })
+    }
+    const action = isStatusRequest ? "turn_status" : req.body?.action || "send"
+    if (!["send", "turn_status", "resume_turn"].includes(action)) {
+      return res.status(400).json({ error: "invalid_chat_action" })
+    }
+    const suppliedClientId = typeof client_message_id === "string" ? client_message_id.trim() : ""
+    if (suppliedClientId.length > 160 || (action !== "send" && (!suppliedClientId || !conversation_id))) {
+      return res.status(400).json({ error: "invalid_chat_turn_id" })
+    }
+    const normalizedClientMessageId = suppliedClientId || randomUUID()
+    turnKey = { userId: user_id, conversationId: cid, clientMessageId: normalizedClientMessageId }
 
-    if (existingClientTurn?.assistantMessage) {
-      console.log("CHAT CLIENT MESSAGE DEDUPLICATED:", {
-        conversation_id: cid,
-        client_message_id: normalizedClientMessageId,
-        user_message_id: existingClientTurn.userMessage.id,
-        assistant_message_id: existingClientTurn.assistantMessage.id,
-      })
-      return res.status(200).json({
-        reply: normalizeAssistantOutput(existingClientTurn.assistantMessage),
-        conversation_id: cid,
-        user_message_id: existingClientTurn.userMessage.id,
-        assistant_message_id: existingClientTurn.assistantMessage.id,
-        model: selectedChatModel,
-        usage: {},
-        attachments: existingClientTurn.assistantMessage.metadata?.attachments || [],
-        deduplicated: true,
-      })
+    if (action === "turn_status") {
+      const status = await transitionChatTurn(supabase, turnKey, "status")
+      return res.status(200).json(chatTurnStatusBody(status, cid))
     }
 
-    if (existingClientTurn) {
-      console.log("CHAT CLIENT MESSAGE STILL PROCESSING:", {
-        conversation_id: cid,
-        client_message_id: normalizedClientMessageId,
-        user_message_id: existingClientTurn.userMessage.id,
-      })
-      return res.status(202).json({
-        processing: true,
-        conversation_id: cid,
-        user_message_id: existingClientTurn.userMessage.id,
-      })
-    }
-
-// 1. save user msg
-const userMessageId = await saveUserMessage(
-  user_id,
-  message,
-  cid,
-  normalizedClientMessageId,
-  normalizedImageUrls,
-  normalizedImageKinds,
-    normalizedFileName
-    ? {
-        fileName: normalizedFileName,
-        fileMimeType,
-        fileSize
+    const incoming = req.body || {}
+    const imageUrls = Array.isArray(incoming.imageUrls)
+      ? incoming.imageUrls.slice(0, 4).filter(url => typeof url === "string" && url)
+      : typeof incoming.imageUrl === "string" && incoming.imageUrl ? [incoming.imageUrl] : []
+    const fileName = trimText(String(incoming.fileName || "").trim(), 160)
+    const fileText = fileName ? trimText(String(incoming.fileText || "").trim(), 12000) : ""
+    const claimFields = action === "send" ? {
+      p_content: typeof incoming.message === "string" ? incoming.message : "",
+      p_metadata: buildChatUserMetadata({
+        imageUrls,
+        imageKinds: normalizeImageKinds(incoming.imageKinds, imageUrls.length),
+        fileName, fileText,
+        fileMimeType: incoming.fileMimeType, fileSize: incoming.fileSize, userVoice: incoming.userVoice,
+      }),
+      p_model: requestedChatModel,
+      p_file_text: fileText,
+    } : {}
+    const turn = await transitionChatTurn(supabase, turnKey, action === "send" ? "claim" : "resume", claimFields)
+    if (turn.state === "completed" && turn.assistant_message_id) {
+      const { data: assistant, error } = await supabase.from("messages").select("id,content,metadata")
+        .eq("user_id", user_id).eq("conversation_id", cid).eq("role", "assistant")
+        .eq("id", turn.assistant_message_id).maybeSingle()
+      if (error) throw error
+      if (assistant) {
+        return res.status(200).json({
+          ...chatTurnStatusBody(turn, cid),
+          reply: normalizeAssistantOutput(assistant),
+          model: turn.model || requestedChatModel,
+          usage: {},
+          attachments: assistant.metadata?.attachments || [],
+          deduplicated: true,
+        })
       }
-    : null,
-  userVoice,
-  selfCallHeaders,
-)
+    }
+    if (!turn.lease_id) {
+      return respondChatTurnState(res, turn.state === "completed" ? { ...turn, state: "outcome_unknown" } : turn, cid)
+    }
+
+    lease = turn.lease_id
+    const leaseFields = { p_lease_id: lease }
+    const beginExternalWork = async () => {
+      paidOperations += 1
+      const result = await transitionChatTurn(supabase, turnKey, "begin_external", leaseFields)
+      if (result.authorized !== true) throw Object.assign(new Error("Chat turn lease lost"), { code: "chat_turn_lease_lost" })
+    }
+    const callChatModel = async (...args) => {
+      await beginExternalWork()
+      return callLLM(...args)
+    }
+
+    const message = turn.content
+    const userMessageId = turn.user_message_id
+    const userVoice = turn.metadata?.userVoice
+    const normalizedImageUrls = turn.metadata?.imageUrls || []
+    const normalizedImageKinds = normalizeImageKinds(turn.metadata?.imageKinds, normalizedImageUrls.length)
+    const normalizedFileName = turn.metadata?.fileName || ""
+    const { fileMimeType, fileSize } = turn.metadata || {}
+    const normalizedFileText = turn.file_text || ""
+    const hasFileText = Boolean(normalizedFileName && normalizedFileText)
+    const requestSourceMode = isRealAlbumRequest(message) ? "real_album_source" : "ordinary"
+    const generatedFileRequest = parseGeneratedFileRequest(message)
+    const diaryTriggerAt = new Date()
+    const selectedChatModel = normalizeChatModel(turn.model)
+
+    if (turn.created) {
+      try {
+        await recordLastConversation(supabase, {
+          userId: user_id, conversationId: cid, userMessageCreatedAt: turn.created_at,
+        })
+      } catch (error) {
+        console.warn("CHAT RECENT WINDOW UPDATE FAILED", privateErrorFields(error))
+      }
+    }
 // 2. history
 const deviceActivityRead = loadRecentDeviceActivity(supabase, req.identity?.authUserId)
 const [historyCandidates, completedUserTurnsResult] = await Promise.all([
@@ -3294,7 +3160,7 @@ const [historyCandidates, completedUserTurnsResult] = await Promise.all([
 ])
 const userMessageCreatedAt = historyCandidates.find(
   (historyMessage) => historyMessage.id === userMessageId
-)?.created_at || new Date().toISOString()
+)?.created_at || turn.created_at
 let activeConversationContext = { items: [] }
 let proactiveAttentionCandidates = []
 let sharedContext = null
@@ -3309,7 +3175,7 @@ try {
   sharedContext = boundSharedContext
 } catch (err) {
   canPersistActiveConversationContext = false
-  console.error("active conversation context read failed; using no context this turn:", err)
+  console.error("active conversation context read failed; using no context this turn:", privateErrorFields(err))
 }
 const expectsWebContext = /^\/搜(?:\s|$)/i.test(message)
   || shouldAutomaticallySearchWeb(message)
@@ -3463,7 +3329,7 @@ try {
 
   if (attributionCorrectionContext) summaryMemory = "";
 } catch (err) {
-  console.error("summary load failed:", err);
+  console.error("summary load failed:", privateErrorFields(err));
 }
 
 let dynamicMemory = []
@@ -3517,7 +3383,12 @@ try {
       embeddingProvider: memoryEmbeddingProvider,
     })
     dynamicMemory = ownedMemoryResult.promptReadyCandidates.map(item => item.content)
-    console.log("OWNED MEMORY RETRIEVAL:", JSON.stringify(ownedMemoryResult.telemetry))
+    const telemetry = ownedMemoryResult.telemetry
+    console.log("OWNED MEMORY RETRIEVAL:", JSON.stringify({
+      ...telemetry,
+      semantic_error_code: telemetry.semantic_error_code
+        ? safeEmbeddingErrorCode({ code: telemetry.semantic_error_code }, "SEMANTIC_RETRIEVAL_FAILED") : null,
+    }))
   }
   if (!ownedAuthoritative) waitUntil(runXiaoCMemoryShadowRead({
     client: supabase,
@@ -3542,7 +3413,7 @@ try {
     },
   }).catch(() => null))
 } catch (err) {
-  console.error("dynamic memory exclusion load failed; injection skipped:", err)
+  console.error("dynamic memory exclusion load failed; injection skipped:", privateErrorFields(err))
 }
 
 const stableMemorySelection = selectStableMemoryContext({
@@ -3733,7 +3604,7 @@ console.log("==========================\n")
 
 // 5. reply
 const imageDescriptionPromise = normalizedImageUrls.length > 0
-  ? callLLM(
+  ? callChatModel(
       [
         {
           role: "user",
@@ -3761,7 +3632,7 @@ const imageDescriptionPromise = normalizedImageUrls.length > 0
         return String(result.reply || "").trim().slice(0, 180)
       })
       .catch(err => {
-        console.error("image description failed:", err)
+        console.error("image description failed:", privateErrorFields(err))
         return ""
       })
   : Promise.resolve("")
@@ -3803,7 +3674,7 @@ if (historyToolOffered) mainChatOptions.tools = [CROSS_WINDOW_HISTORY_TOOL]
 const initialChatOptions = imageToolOffered
   ? { ...mainChatOptions, tools: [...mainChatOptions.tools, CHAT_IMAGE_TOOL] }
   : mainChatOptions
-let llm = await callLLM(messages, selectedChatModel, initialChatOptions)
+let llm = await callChatModel(messages, selectedChatModel, initialChatOptions)
 const mainChatLlmCalls = [{
   request_purpose: "normal_chat",
   model: selectedChatModel,
@@ -3826,7 +3697,7 @@ if (historyTurn) {
     elapsed_ms: historyTurn.elapsedMs,
   })
   try {
-    llm = await callLLM([...messages, ...historyTurn.messages], selectedChatModel, {
+    llm = await callChatModel([...messages, ...historyTurn.messages], selectedChatModel, {
       ...mainChatOptions, tool_choice: "none",
     })
     mainChatLlmCalls.push({
@@ -3868,13 +3739,13 @@ for (let step = 0; step < 3; step++) {
         publishRequested: mayPublishAlbum(message) })
     } catch (error) {
       selectedChatAlbum = null
-      result = albumReplyState({ result: { ok: false, error: error.message }, publishRequested: false })
+      result = albumReplyState({ result: { ok: false, error: "ALBUM_TOOL_FAILED" }, publishRequested: false })
     }
     results.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) })
   }
   albumMessages = [...albumMessages, rawMessage, ...results]
   if (visionPhotos.length) albumMessages.push(buildAlbumVisionMessage(visionPhotos))
-  llm = await callLLM(albumMessages, selectedChatModel, { ...mainChatOptions,
+  llm = await callChatModel(albumMessages, selectedChatModel, { ...mainChatOptions,
     tool_choice: step === 2 || selectedChatAlbum || visionPhotos.length ? "none" : "auto" })
   mainChatLlmCalls.push({ request_purpose: "normal_chat_after_album_tool", model: selectedChatModel, usage: llm.usage || {} })
   reply = llm.reply
@@ -3912,7 +3783,7 @@ ${fallbackWebSearch}
       messages[messages.length - 1]
     ]
 
-    llm = await callLLM(searchedMessages, selectedChatModel, historyToolOffered
+    llm = await callChatModel(searchedMessages, selectedChatModel, historyToolOffered
       ? { ...mainChatOptions, tools: [], tool_choice: "none" }
       : mainChatOptions)
     mainChatLlmCalls.push({
@@ -3938,6 +3809,7 @@ ${fallbackWebSearch}
         sourceMode: requestSourceMode,
       })
       const imageResult = await executeChatImage({
+        beforeProvider: beginExternalWork,
         decision: imageToolCall,
         authorization,
         sourceMode: requestSourceMode,
@@ -3967,8 +3839,8 @@ ${fallbackWebSearch}
       } else if (imageResult.status === "failed") {
         chatImageExecution.stage = imageResult.stage
         console.error("CHAT IMAGE GENERATION FAILED:", {
-          code: imageResult.error?.code || null,
-          message: trimText(imageResult.error?.message, 240),
+          stage: imageResult.stage,
+          ...privateErrorFields(imageResult.error),
         })
       } else {
         console.info("CHAT IMAGE NOT STARTED:", imageToolCall.error || "consent_evidence_missing")
@@ -3984,6 +3856,7 @@ ${fallbackWebSearch}
         console.warn("GENERATED FILE OUTPUT TRUNCATED:", llm.finishReason)
         reply = "文件内容达到输出长度上限，被截断了。这次我没有把它当成完整文件交付。"
       } else try {
+        await beginExternalWork()
         const attachment = await createGeneratedAttachment({
           supabase,
           user_id,
@@ -3995,7 +3868,7 @@ ${fallbackWebSearch}
         attachments = [attachment]
         reply = `整理好了，文件在这里：${attachment.name}`
       } catch (error) {
-        console.error("GENERATED FILE CREATE FAILED:", error)
+        console.error("GENERATED FILE CREATE FAILED:", privateErrorFields(error))
         reply = `文件这次没生成成功，整理好的内容我先放在这里。\n\n${generatedContent}`
       }
     }
@@ -4042,12 +3915,10 @@ console.log("======================================\n")
     }
 
     // 6. save assistant
-    const assistantMessageId = await saveMessage(
-      user_id,
-      "assistant",
-      reply,
-      cid,
-      {
+    const completion = await transitionChatTurn(supabase, turnKey, "complete", {
+      ...leaseFields,
+      p_content: reply,
+      p_metadata: {
         ...(attachments.length ? { attachments } : {}),
         ...(crossWindowHistoryDerived ? { crossWindowHistoryDerived: true } : {}),
         replyToUserMessageId: userMessageId,
@@ -4061,8 +3932,12 @@ console.log("======================================\n")
         ...(imageGenerationUsage ? { imageGenerationUsage } : {}),
         ...(chatImageExecution ? { chatImageExecution } : {}),
       },
-      selfCallHeaders,
-    )
+    })
+    if (completion.state !== "completed" || !completion.assistant_message_id) {
+      return respondChatTurnState(res, completion, cid)
+    }
+    committed = true
+    const assistantMessageId = completion.assistant_message_id
 
     waitUntil(sendNormalChatPush({
       user_id,
@@ -4082,7 +3957,7 @@ console.log("======================================\n")
     }).catch(error => {
       console.error("normal chat push notification failed:", {
         message_id: assistantMessageId,
-        error: trimText(error?.message, 240),
+        ...privateErrorFields(error),
       })
     }))
 
@@ -4104,7 +3979,7 @@ console.log("======================================\n")
           }
 
         } catch (err) {
-          console.error("image metadata task failed:", err)
+          console.error("image metadata task failed:", privateErrorFields(err))
         }
       })())
     }
@@ -4130,7 +4005,7 @@ console.log("======================================\n")
           )
           const summaryResult = await summaryResponse.json().catch(() => null)
           if (!summaryResponse.ok) {
-            throw new Error(summaryResult?.error || `Summary update failed: ${summaryResponse.status}`)
+            throw Object.assign(new Error("Summary dispatch failed"), { status: summaryResponse.status })
           }
           console.log(
             summaryResult?.deferred
@@ -4139,7 +4014,7 @@ console.log("======================================\n")
             summaryResult?.reason || null
           )
         } catch (err) {
-          console.error("update-summary after reply failed:", err)
+          console.error("update-summary after reply failed:", privateErrorFields(err))
         }
       })())
     }
@@ -4254,11 +4129,11 @@ console.log("======================================\n")
                     })
                   }
                 } catch (consolidationError) {
-                  console.error("stable memory consolidation failed:", consolidationError)
+                  console.error("stable memory consolidation failed:", privateErrorFields(consolidationError))
                 }
               }
             } catch (err) {
-              console.error("hold-hook failed:", err)
+              console.error("hold-hook failed:", privateErrorFields(err))
             }
           }
           const nativeSource = allowedMemoryUserSources.find(source => (
@@ -4309,7 +4184,7 @@ console.log("======================================\n")
           }
         }
       } catch (err) {
-        console.error("memory judge task failed:", err)
+        console.error("memory judge task failed:", privateErrorFields(err))
         await writeXiaoCMemoryCaptureStageAudit({
           client: supabase,
           userId: user_id,
@@ -4341,7 +4216,7 @@ console.log("======================================\n")
         selectedAlbum: mayPublishAlbum(message) ? selectedChatAlbum : null,
       })
         .catch(err => {
-          console.error("moment auto-create failed:", err)
+          console.error("moment auto-create failed:", privateErrorFields(err))
         })
     )
 
@@ -4352,9 +4227,9 @@ console.log("======================================\n")
       model: selectedChatModel,
       activity_at: userMessageCreatedAt || new Date(),
     }).then(task => {
-      if (task) console.log("BP1 CACHE KEEPALIVE QUEUED:", task)
+      if (task) console.log("BP1 CACHE KEEPALIVE QUEUED:", { id: task.id, due_at: task.due_at })
     }).catch(err => {
-      console.error("BP1 cache keepalive enqueue failed:", err)
+      console.error("BP1 cache keepalive enqueue failed:", privateErrorFields(err))
     }))
 
     waitUntil((async () => {
@@ -4391,7 +4266,7 @@ console.log("======================================\n")
         persist_active_context: canPersistActiveConversationContext,
         })
       } catch (err) {
-        console.error("active conversation context update failed:", err)
+        console.error("active conversation context update failed:", privateErrorFields(err))
       }
 
       try {
@@ -4405,10 +4280,10 @@ console.log("======================================\n")
         })
 
         if (inactivityTask) {
-          console.log("INACTIVITY REACH-OUT QUEUED:", inactivityTask)
+          console.log("INACTIVITY REACH-OUT QUEUED:", { id: inactivityTask.id, due_at: inactivityTask.due_at })
         }
       } catch (err) {
-        console.error("inactivity reach-out enqueue failed:", err)
+        console.error("inactivity reach-out enqueue failed:", privateErrorFields(err))
       }
     })())
 
@@ -4418,7 +4293,7 @@ console.log("======================================\n")
       sharedContext,
       assistantMessageId,
     }).catch(err => {
-      console.error("shared context batch update failed:", err)
+      console.error("shared context batch update failed:", privateErrorFields(err))
     }))
 
 let responseAttachments = attachments
@@ -4444,6 +4319,7 @@ if (attachments[0]?.type === "generated_image") {
 
 return res.status(200).json({
   reply,
+  turn_state: "completed",
   conversation_id: cid,
   user_message_id: userMessageId,
   assistant_message_id: assistantMessageId,
@@ -4452,15 +4328,19 @@ return res.status(200).json({
   attachments: responseAttachments,
 })
 
-  } catch (e) {
-    console.error(e)
-    if (e?.code === "message_persistence_failed") {
-      return res.status(503).json({
-        error: "Message could not be saved",
-        code: "message_persistence_failed",
-        retryable: true,
-      })
+  } catch (error) {
+    console.error("CHAT REQUEST FAILED", { paid_operations: paidOperations, ...privateErrorFields(error) })
+    if (turnKey && lease) {
+      try {
+        const rejection = paidOperations === 1 && error?.code === "provider_http_error" &&
+          isConfirmedProviderRejection(error.status)
+        const status = await transitionChatTurn(supabase, turnKey, committed ? "status" : rejection ? "reject_first" : "fail",
+          { p_lease_id: lease })
+        if (status.state !== "completed") return respondChatTurnState(res, status, turnKey.conversationId)
+      } catch (statusError) {
+        console.warn("CHAT TURN STATE UNAVAILABLE", privateErrorFields(statusError))
+      }
     }
-    return res.status(500).json({ error: e.message })
+    return res.status(503).json({ error: "chat_status_unavailable", code: "chat_status_unavailable" })
   }
 }

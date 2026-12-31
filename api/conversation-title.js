@@ -37,7 +37,7 @@ export default async function handler(req, res) {
 
       if (error) {
         return res.status(500).json({
-          error: error.message,
+          error: "conversation_title_request_failed",
         });
       }
 
@@ -88,7 +88,7 @@ export default async function handler(req, res) {
 
       if (error) {
         return res.status(500).json({
-          error: error.message,
+          error: "conversation_title_request_failed",
         });
       }
 
@@ -119,7 +119,7 @@ export default async function handler(req, res) {
 
     if (error) {
       return res.status(500).json({
-        error: error.message,
+        error: "conversation_title_request_failed",
       });
     }
 
@@ -130,7 +130,7 @@ export default async function handler(req, res) {
     });
   } catch (e) {
     return res.status(500).json({
-      error: e.message,
+      error: "conversation_title_request_failed",
     });
   }
 }

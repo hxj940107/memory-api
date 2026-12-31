@@ -137,7 +137,7 @@ test("normal chat replies also dispatch push while the client suppresses it on t
   const chat = fs.readFileSync("api/chat.js", "utf8")
   const layout = fs.readFileSync("mobile/XiaoC/src/app/_layout.tsx", "utf8")
 
-  const saveIndex = chat.indexOf("const assistantMessageId = await saveMessage(")
+  const saveIndex = chat.indexOf("const completion = await transitionChatTurn(supabase, turnKey, \"complete\"")
   const pushIndex = chat.indexOf("waitUntil(sendNormalChatPush({", saveIndex)
   assert.ok(saveIndex >= 0 && pushIndex > saveIndex)
   assert.match(chat, /messageType: "normal_chat"/)

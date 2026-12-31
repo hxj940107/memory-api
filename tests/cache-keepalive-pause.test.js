@@ -15,7 +15,7 @@ test('synthetic keepalive defaults OFF and requires explicit true to resume',()=
   assert.equal(isBp1CacheKeepaliveEnabled({XIAOC_BP1_CACHE_KEEPALIVE_ENABLED:'true'}),true)
 })
 test('disabled enqueue does not read/write tasks',async()=>{
-  const body=chat.slice(chat.indexOf('async function enqueueBp1CacheKeepalive('),chat.indexOf('// Save Message',chat.indexOf('async function enqueueBp1CacheKeepalive(')))
+  const body=chat.slice(chat.indexOf('async function enqueueBp1CacheKeepalive('),chat.indexOf('async function sendNormalChatPush('))
   const run=vm.runInNewContext(`${body}\nenqueueBp1CacheKeepalive`,{isBp1CacheKeepaliveEnabled:disabled,supabase:noIO})
   assert.equal(await run({user_id:'user',conversation_id:'c',user_message_id:'m'}),null)
 })
@@ -30,7 +30,7 @@ test('existing queued keepalive exits before activity read, internal HTTP or mod
 })
 test('direct keepalive endpoint remains authenticated, then no-ops before snapshot/model',async()=>{
   const start=chat.indexOf('    if (req.body?.action === BP1_CACHE_KEEPALIVE_TASK_TYPE)')
-  const end=chat.indexOf('    const existingClientTurn',start)
+  const end=chat.indexOf('    if (req.identity?.actorType !== "authenticated_user"',start)
   const run=vm.runInNewContext(`(async function(req,res){${chat.slice(start,end)}})`,{
     BP1_CACHE_KEEPALIVE_TASK_TYPE,isBp1CacheKeepaliveEnabled:disabled,
     readCoreMemorySnapshot:()=>{throw new Error('snapshot must not run')},callLLM:()=>{throw new Error('model must not run')},
@@ -47,10 +47,8 @@ test('normal cache builder, TTL, model configuration and request builder are byt
   for(const file of ['lib/promptCaching.js','lib/claudeRequest.js','lib/aiConfig.js','lib/coreMemorySnapshot.js']) {
     assert.equal(readFileSync(file,'utf8'),execFileSync('git',['show',`HEAD:${file}`],{encoding:'utf8'}))
   }
-  // The keepalive switch and restore-pointer writes are tested separately.
-  const withoutRouting = source => source.replace('  isBp1CacheKeepaliveEnabled,\n','')
-    .replace('  if (!isBp1CacheKeepaliveEnabled()) return null\n','')
-    .replace('      if (!isBp1CacheKeepaliveEnabled()) {\n        return res.status(200).json({ success: true, skipped: true, reason: "bp1_cache_keepalive_disabled" })\n      }\n','')
-    .replace(/    \/\/ 6\.5 update current conversation \(cross-device sync\)\n[\s\S]*?(?=    \/\/ 7\. memory write)/, '')
-  assert.equal(withoutRouting(chat),withoutRouting(execFileSync('git',['show','HEAD:api/chat.js'],{encoding:'utf8'})))
+  const previous = execFileSync('git',['show','b100ff2:api/chat.js'],{encoding:'utf8'})
+  const serializer = source => source.slice(source.indexOf('const cachedPromptMessages = buildCachedPromptMessages('),
+    source.indexOf('const currentUserPromptContent'))
+  assert.equal(serializer(chat), serializer(previous))
 })

@@ -1,3 +1,4 @@
+import { privateErrorFields, privateHistoryMetadata } from "../lib/privateDiagnostics.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { readFileSync } from "node:fs"
@@ -14,7 +15,7 @@ function historyHandler(client, allowed = true, identityOptions = null) {
     .replace(/const supabase = createClient\([\s\S]*?\)\n/, "")
     .replace("export default async function handler", "async function handler")
   return vm.runInNewContext(`${source}\nhandler`, {
-    supabase: client, getLatestHistoryMessage,
+    supabase: client, getLatestHistoryMessage, privateErrorFields, privateHistoryMetadata,
     requireRequestIdentity: async (_req, res) => {
       if (identityOptions) return enforceRequestIdentity(_req, res, identityOptions)
       if (!allowed) res.status(401).json({ error: "Unauthorized" })
@@ -94,6 +95,8 @@ test("sync keeps in-flight protection and ignores responses for changed chat or 
   let release, requests = 0, restores = 0
   const ctx = { conversationIdRef: { current: "c" }, historyLocationModeRef: { current: false }, historySyncFocusedRef: { current: true }, historyRefreshInFlightRef: { current: false }, AppState: { currentState: "active" }, APP_USER_ID: "user", latestCloudMessageIdRef: { current: "old" }, skipNextMessageAutoScrollRef: { current: false }, console, apiJson: async (_path, opts) => { assert.equal(opts.query.action, "latest"); requests++; return new Promise(resolve => { release = resolve }) }, restoreConversation: async () => restores++ }
   ctx.conversationViewRef = { current: 1 }
+  ctx.pendingReplyClientIdRef = { current: null }
+  ctx.statusProbeClientIdRef = { current: null }
   ctx.latestHistoryReaderRef = { current: createLatestHistoryReader() }
   const refresh = vm.runInNewContext(`${fn}\nrefresh`, ctx)
   const first = refresh(); await refresh(); assert.equal(requests, 1)

@@ -19,6 +19,7 @@ type RequestFailure = {
 
 export function classifyChatDeliveryFailure(
   failure: unknown,
+  attempted = false,
 ): ChatDeliveryFailure {
   const error = (failure || {}) as RequestFailure;
   const message = typeof error.message === "string" ? error.message : "";
@@ -36,8 +37,8 @@ export function classifyChatDeliveryFailure(
   if (!status) {
     return {
       kind: "network",
-      notice: "网络连接中断了，这条消息还没送达。检查网络后点重试。",
-      outcomeUnknown: false,
+      notice: attempted ? "连接中断，正在确认这条消息的回复状态。" : "网络连接中断了。检查网络后点重试。",
+      outcomeUnknown: attempted,
     };
   }
 
@@ -76,6 +77,6 @@ export function classifyChatDeliveryFailure(
   return {
     kind: "service",
     notice: "服务暂时出了点问题，这次回复没有完成。稍后再重试。",
-    outcomeUnknown: false,
+    outcomeUnknown: attempted && status >= 500,
   };
 }

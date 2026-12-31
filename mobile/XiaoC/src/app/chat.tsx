@@ -48,6 +48,7 @@ import { Fragment, useState, useRef, useEffect, useCallback } from "react";
 
 import ConversationList from "../components/ConversationList";
 import { APP_USER_ID, apiJson, postJson } from "../config/api";
+import { chatTurnPresentation, type ChatTurnResponse, type ChatTurnState } from "../lib/chatTurnStatus";
 import {
   clearLastConversation,
   getBestLastConversation,
@@ -122,7 +123,7 @@ type Message = {
   voiceReplyRequested?: boolean;
   localAudioUri?: string;
   localAudioDuration?: number;
-  status?: "sending" | "syncing" | "sent" | "failed";
+  status?: "sending" | "syncing" | "sent" | "failed" | "uncertain" | "expired";
   diarySaveStatus?: "idle" | "saving" | "saved" | "failed";
   treeholeDraft?: TreeholeDraft;
   treeholeSaveStatus?: "idle" | "saving" | "saved" | "failed";
@@ -132,6 +133,8 @@ type Message = {
     proactiveType?: string;
     proactiveTaskId?: string;
     clientMessageId?: string;
+    privateChatTurn?: boolean;
+    privateChatTurnState?: ChatTurnState;
     replyToUserMessageId?: string;
     replyToClientMessageId?: string;
     attachments?: GeneratedAttachment[];
@@ -172,6 +175,8 @@ type HistoryItem = {
     proactiveType?: string;
     proactiveTaskId?: string;
     clientMessageId?: string;
+    privateChatTurn?: boolean;
+    privateChatTurnState?: ChatTurnState;
     replyToUserMessageId?: string;
     replyToClientMessageId?: string;
     attachments?: GeneratedAttachment[];
@@ -180,7 +185,7 @@ type HistoryItem = {
   };
 };
 
-type ChatResponse = {
+type ChatResponse = ChatTurnResponse & {
   reply?: string;
   conversation_id?: string;
   user_message_id?: string | null;
@@ -1111,6 +1116,8 @@ export default function ChatScreen() {
   const latestCloudMessageIdRef = useRef<string | null>(null);
   const historyRefreshInFlightRef = useRef(false);
   const pendingReplyClientIdRef = useRef<string | null>(null);
+  const statusProbeClientIdRef = useRef<string | null>(null);
+  const statusProbeDeadlineRef = useRef(0);
   const hasRestoredConversationRef = useRef(false);
   const conversationTitleInitializedRef = useRef(false);
   const lastRestoreRouteKeyRef = useRef<string | null>(null);
@@ -1122,6 +1129,7 @@ export default function ChatScreen() {
     setConversationId(id);
     conversationTitleInitializedRef.current = hasTitle;
     pendingReplyClientIdRef.current = null;
+    statusProbeClientIdRef.current = null;
     latestCloudMessageIdRef.current = null;
     setIsTyping(false);
     setDeliveryNotice(null);
@@ -1237,6 +1245,9 @@ export default function ChatScreen() {
   };
 
   const restoreHistoryItems = async (data: HistoryItem[]) => {
+    const answered = new Set(data.flatMap((item) =>
+      item.role === "assistant" && item.metadata?.replyToClientMessageId ? [item.metadata.replyToClientMessageId] : [],
+    ));
     let savedDiaryKeys = new Set<string>();
 
     if (
@@ -1312,7 +1323,9 @@ export default function ChatScreen() {
             voice: normalizeMessageVoiceAsset(item.metadata) || undefined,
             userVoice: normalizeUserVoiceAsset(item.metadata) || undefined,
           },
-          status: "sent",
+          status: item.role === "user" && !answered.has(item.metadata?.clientMessageId || "")
+            ? chatTurnPresentation(item.metadata?.privateChatTurnState)?.status || "sent"
+            : "sent",
         } satisfies Message;
       }),
     );
@@ -1916,17 +1929,24 @@ export default function ChatScreen() {
       if (!ownsHistory()) return;
 
       const pendingReplyClientId = pendingReplyClientIdRef.current;
-      if (
-        pendingReplyClientId &&
-        data.some(
-          (item) =>
-            item.role === "assistant" &&
-            item.metadata?.replyToClientMessageId === pendingReplyClientId,
-        )
-      ) {
+      if (pendingReplyClientId && data.some((item) =>
+        item.role === "assistant" && item.metadata?.replyToClientMessageId === pendingReplyClientId,
+      )) {
         pendingReplyClientIdRef.current = null;
+        statusProbeClientIdRef.current = null;
         setIsTyping(false);
         setDeliveryNotice(null);
+      } else if (!locatingMessageId && !pendingReplyClientId) {
+        const lastMessage = restoredMessages.at(-1);
+        const legacyUnanswered = lastMessage?.role === "user" && !lastMessage.metadata?.privateChatTurn;
+        const recoverable = restoredMessages.findLast((item) => item.status === "syncing" && item.clientId)
+          || (legacyUnanswered ? lastMessage : undefined);
+        if (recoverable?.clientId) {
+          pendingReplyClientIdRef.current = recoverable.clientId;
+          statusProbeClientIdRef.current = recoverable.clientId;
+          statusProbeDeadlineRef.current = Date.now() + 180_000;
+          void readChatTurnStatus(id, view, recoverable.clientId);
+        }
       }
 
       if (locatingMessageId) {
@@ -2022,6 +2042,41 @@ export default function ChatScreen() {
     }
   };
 
+  const applyChatTurnStatus = (id: string, view: number, clientId: string, data: ChatTurnResponse) => {
+    if (!audioLifecycleMountedRef.current || conversationIdRef.current !== id ||
+      conversationViewRef.current !== view || pendingReplyClientIdRef.current !== clientId ||
+      (data.conversation_id && data.conversation_id !== id)) return;
+    const presentation = chatTurnPresentation(data.turn_state || (data.processing ? "processing" : undefined));
+    if (!presentation) return;
+    setMessages((current) => {
+      const original = current.find((item) => item.role === "user" && (item.clientId || item.id) === clientId);
+      return original ? reconcileLocalMessageCloudId(current, original.id, data.user_message_id, { status: presentation.status }) : current;
+    });
+    setDeliveryNotice(presentation.notice);
+    if (presentation.status === "syncing") statusProbeDeadlineRef.current = Date.now() + 180_000;
+    if (presentation.status !== "syncing") {
+      pendingReplyClientIdRef.current = null;
+      statusProbeClientIdRef.current = null;
+      setIsTyping(false);
+    }
+  };
+
+  const readChatTurnStatus = async (id: string, view: number, clientId: string) => {
+    try {
+      const status = await apiJson<ChatTurnResponse>("/api/chat", {
+        query: { action: "turn_status", user_id: APP_USER_ID, conversation_id: id, client_message_id: clientId },
+      });
+      applyChatTurnStatus(id, view, clientId, status);
+    } catch (error) {
+      // A backend rollback may lack the read-only status endpoint. Keep history
+      // reconciliation and release the UI without sending a replacement request.
+      const status = (error as { status?: number })?.status;
+      if (status === 405 || status === 401 || status === 403 || Date.now() >= statusProbeDeadlineRef.current) {
+        applyChatTurnStatus(id, view, clientId, { turn_state: "outcome_unknown" });
+      }
+    }
+  };
+
   const historySyncFocusedRef = useRef(false);
   const latestHistoryReaderRef = useRef(createLatestHistoryReader());
   const refreshIfCloudHistoryChanged = async () => {
@@ -2038,6 +2093,10 @@ export default function ChatScreen() {
       return;
 
     historyRefreshInFlightRef.current = true;
+    const pending = statusProbeClientIdRef.current;
+    if (pending && pendingReplyClientIdRef.current === pending) {
+      void readChatTurnStatus(id, view, pending);
+    }
 
     try {
       const latest = await latestHistoryReaderRef.current((action) =>
@@ -2106,6 +2165,7 @@ export default function ChatScreen() {
     const shouldInitializeTitle = ownsView() && !conversationTitleInitializedRef.current;
     if (ownsView()) {
       pendingReplyClientIdRef.current = clientMessageId;
+      statusProbeClientIdRef.current = null;
       setDeliveryNotice(null);
       setIsTyping(true);
     }
@@ -2119,13 +2179,15 @@ export default function ChatScreen() {
       if (isVisible()) scrollToLatestMessage(true);
     }, 100);
 
+    let attempted = false;
     try {
       const userText =
         messageToSend.text ||
         (messageToSend.fileName
           ? `请读取这个文件：${messageToSend.fileName}`
           : "请看这张图片。");
-      const imagesToSend = messageToSend.imageAssets || [];
+      const resumingSavedTurn = Boolean(messageToSend.cloudId);
+      const imagesToSend = resumingSavedTurn ? [] : messageToSend.imageAssets || [];
       const imageUrls = [];
       const imageKinds: ImageKind[] = [];
 
@@ -2168,9 +2230,13 @@ export default function ChatScreen() {
 
       const selectedModel = await getSelectedChatModel();
 
+      if (isVisible()) await saveLocalLastConversation(id).catch(() => {});
+      attempted = true;
       const data = await postJson<ChatResponse>(
         "/api/chat",
-        {
+        resumingSavedTurn ? {
+          action: "resume_turn", user_id: APP_USER_ID, conversation_id: id, client_message_id: clientMessageId,
+        } : {
           user_id: APP_USER_ID,
           message: userText,
           client_message_id: clientMessageId,
@@ -2192,12 +2258,6 @@ export default function ChatScreen() {
 
       if (data.conversation_id && data.conversation_id !== id) {
         throw new Error("Chat response conversation does not match the submitted conversation");
-      }
-
-      if (data.conversation_id && isVisible()) {
-        void saveLocalLastConversation(id).catch((error) => {
-          console.log("Local conversation restore save failed:", error);
-        });
       }
 
       if (data.conversation_id && shouldInitializeTitle && !data.processing) {
@@ -2224,15 +2284,8 @@ export default function ChatScreen() {
       if (!ownsView()) return;
 
       if (data.processing) {
-        setMessages((prev) =>
-          reconcileLocalMessageCloudId(
-            prev,
-            messageToSend.id,
-            data.user_message_id,
-            { status: "syncing" },
-          ),
-        );
-        setDeliveryNotice("回复还在同步，不用重复发送。");
+        if (pendingReplyClientIdRef.current === clientMessageId) statusProbeClientIdRef.current = clientMessageId;
+        applyChatTurnStatus(id, view, clientMessageId, data);
         [1500, 5000, 15_000].forEach((delay) => {
           setTimeout(() => {
             if (isVisible()) void refreshIfCloudHistoryChanged();
@@ -2251,6 +2304,7 @@ export default function ChatScreen() {
       );
 
       pendingReplyClientIdRef.current = null;
+      statusProbeClientIdRef.current = null;
       setDeliveryNotice(null);
 
       const treeholeDraft = parseTreeholeDraft(data.reply || "");
@@ -2289,6 +2343,7 @@ export default function ChatScreen() {
 
       const shouldPrepareVoiceReply =
         messageToSend.voiceReplyRequested &&
+        !data.deduplicated &&
         assistantCloudId &&
         !treeholeDraft &&
         canOfferMessageVoice(assistantMessage);
@@ -2337,12 +2392,19 @@ export default function ChatScreen() {
         setIsTyping(false);
       }
     } catch (error) {
-      console.log("CHAT ERROR:", error);
-      if (!ownsView()) return;
+      if (!ownsView() || pendingReplyClientIdRef.current !== clientMessageId) return;
+      const status = (error as { chatTurn?: ChatTurnResponse })?.chatTurn;
+      if (status?.turn_state) {
+        applyChatTurnStatus(id, view, clientMessageId, status);
+        if (isVisible()) void refreshIfCloudHistoryChanged();
+        return;
+      }
 
-      const failure = classifyChatDeliveryFailure(error);
+      const failure = classifyChatDeliveryFailure(error, attempted);
 
       if (failure.outcomeUnknown) {
+        statusProbeClientIdRef.current = clientMessageId;
+        statusProbeDeadlineRef.current = Date.now() + 180_000;
         setMessages((prev) =>
           prev.map((item) =>
             item.id === messageToSend.id
@@ -2358,6 +2420,7 @@ export default function ChatScreen() {
         });
       } else {
         pendingReplyClientIdRef.current = null;
+        statusProbeClientIdRef.current = null;
         setIsTyping(false);
         setDeliveryNotice(failure.notice);
         setMessages((prev) =>
@@ -3528,9 +3591,14 @@ export default function ChatScreen() {
                             </Pressable>
                           )}
 
+                        {(item.status === "uncertain" || item.status === "expired") && (
+                          <Text style={styles.messageTime}>
+                            {item.status === "expired" ? "文件已过期" : "回复结果待确认"}
+                          </Text>
+                        )}
+
                         {!item.imageUri &&
                           !item.imageUris?.length &&
-                          !isUserVoice &&
                           item.status === "failed" && (
                             <Pressable
                               style={styles.textRetryButton}

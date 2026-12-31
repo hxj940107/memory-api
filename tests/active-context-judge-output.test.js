@@ -239,7 +239,8 @@ const validOutput = JSON.stringify({
   const parsed = parseActiveContextJudgeOutput(malformed)
   assert.equal(parsed.diagnostics.status, "parse_failed")
   assert.match(parsed.diagnostics.error_code, /proactive_event_proposal/)
-  assert.match(parsed.diagnostics.raw_output_summary, /active_context/)
+  assert.equal(parsed.diagnostics.raw_output_summary, undefined)
+  assert.ok(parsed.diagnostics.raw_output_chars > 0)
   assert.equal(parsed.activeContext.items[0].topic, "周五考试")
   assert.deepEqual(parsed.proactiveEventProposals, [])
 }

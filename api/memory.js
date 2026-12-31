@@ -1,3 +1,4 @@
+import { privateErrorFields, providerHttpError } from "../lib/privateDiagnostics.js"
 import { commitSharedWorkingContext, mergeMessageMetadata } from "../lib/conversationPersistence.js"
 import { isMomentSourceGrounded, isMomentImageGrounded } from "../lib/momentNarration.js"
 import { generateAssociationCues } from "../lib/memoryAssociationShadow.js"
@@ -220,7 +221,7 @@ async function sendContentUpdateNotification(userId, type) {
   } catch (error) {
     console.error("content update push failed:", {
       type,
-      error: trimText(error?.message, 240),
+      ...privateErrorFields(error),
     })
     return { attempted: true, reason: "content_notification_failed" }
   }
@@ -582,7 +583,7 @@ async function resolveMomentImageForResponse(user_id, value) {
     .maybeSingle()
 
   if (error || !data?.storage_path) {
-    if (error) console.error("ALBUM MOMENT IMAGE LOAD FAILED:", error)
+    if (error) console.error("ALBUM MOMENT IMAGE LOAD FAILED:", privateErrorFields(error))
     return parsedImage
   }
 
@@ -797,13 +798,7 @@ async function callSmallLLM(messages, options = {}) {
 
   const data = await res.json().catch(() => null)
 
-  if (!res.ok) {
-    throw new Error(
-      data?.error?.message ||
-        data?.message ||
-        `OpenRouter request failed: ${res.status}`
-    )
-  }
+  if (!res.ok) throw providerHttpError(res.status)
 
   console.log("AI TASK USAGE:", {
     request_purpose: requestPurpose,
@@ -950,7 +945,7 @@ function parseManualDiaryDraft(raw) {
       sections,
     }
   } catch (error) {
-    console.error("manual diary parse failed:", error)
+    console.error("manual diary parse failed:", privateErrorFields(error))
     return null
   }
 }
@@ -1041,7 +1036,7 @@ async function createXiaoCReplyForMomentComment({
 
   if (momentError || !moment) {
     if (momentError) {
-      console.error("moment reply load failed:", momentError)
+      console.error("moment reply load failed:", privateErrorFields(momentError))
     }
 
     return null
@@ -1107,7 +1102,7 @@ ${trimText(userComment, 160)}
     .single()
 
   if (error) {
-    console.error("moment reply save failed:", error)
+    console.error("moment reply save failed:", privateErrorFields(error))
     return null
   }
 
@@ -1151,7 +1146,7 @@ async function createXiaoCCommentForUserMoment({ user_id, moment_id, text, image
     .single()
 
   if (error) {
-    console.error("moment user post reply save failed:", error)
+    console.error("moment user post reply save failed:", privateErrorFields(error))
     return null
   }
 
@@ -1364,7 +1359,7 @@ ${trimText(recentChat, 1800) || "最近没有可用聊天上下文"}
     return parseMomentDecision(raw)
   } catch (err) {
     console.error("moment decision parse failed, retrying:", {
-      error: err?.message || "invalid_json",
+      error_code: "invalid_json",
       outputLength: String(raw || "").length,
     })
   }
@@ -2044,7 +2039,7 @@ function parseAutonomousTreeholeDrafts(raw, sourceMessages = []) {
     }).filter(Boolean)
     return { valid: true, drafts, rejectedProvenanceCount }
   } catch (error) {
-    console.error("autonomous treehole parse failed:", error)
+    console.error("autonomous treehole parse failed:", privateErrorFields(error))
     return { valid: false, drafts: [] }
   }
 }
@@ -2113,7 +2108,7 @@ async function fetchChinaCalendarDay(localDate) {
   } catch (error) {
     return {
       ...normalizeChinaDayType(null, localDate),
-      error: trimText(error?.message || "holiday calendar unavailable", 160),
+      error: "holiday_calendar_unavailable",
     }
   }
 }
@@ -3310,7 +3305,7 @@ async function saveProactiveMessage({ user_id, conversation_id, content, task, m
       attempted: true,
       delivered_to_expo: false,
       reason: "push_diagnostics_failed",
-      error: trimText(error?.message, 240),
+      ...privateErrorFields(error),
     }
   }
 
@@ -3320,7 +3315,7 @@ async function saveProactiveMessage({ user_id, conversation_id, content, task, m
       patch: { pushNotification: { ...pushDiagnostics, evaluated_at: new Date().toISOString() } },
     })
   } catch (error) {
-    console.error("proactive push diagnostics save failed", error?.code || error?.message)
+    console.error("proactive push diagnostics save failed", privateErrorFields(error))
   }
 
   console.log("PROACTIVE PUSH NOTIFICATION:", {
@@ -4384,10 +4379,10 @@ async function checkPendingProactiveTasks() {
       now: now.toISOString(),
     })
   } catch (error) {
-    console.error("proactive attention reconciliation failed:", error)
+    console.error("proactive attention reconciliation failed:", privateErrorFields(error))
     reconciliation = {
       failed: true,
-      error: trimText(error?.message || "reconciliation failed", 180),
+      error: "attention_reconciliation_failed",
     }
   }
 
@@ -4398,10 +4393,10 @@ async function checkPendingProactiveTasks() {
       now,
     })
   } catch (error) {
-    console.error("inactivity lifecycle reconciliation failed:", error)
+    console.error("inactivity lifecycle reconciliation failed:", privateErrorFields(error))
     inactivityReconciliation = {
       failed: true,
-      error: trimText(error?.message || "inactivity reconciliation failed", 180),
+      error: "inactivity_reconciliation_failed",
     }
   }
 
@@ -4556,7 +4551,7 @@ async function checkPendingProactiveTasks() {
     } catch (taskError) {
       treeholeError = taskError
       failed += 1
-      console.error("xiaoc proactive task failed:", taskError)
+      console.error("xiaoc proactive task failed:", privateErrorFields(taskError))
       const isEmptyTreeholeGeneration = task.type === "treehole_autonomous_update" &&
         taskError.message === "treehole_generation_returned_no_visible_draft"
       const failurePlan = planBackgroundFailure({
@@ -4570,16 +4565,16 @@ async function checkPendingProactiveTasks() {
             ? "skipped"
             : failurePlan.status,
           due_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
-          last_error: taskError.message || "proactive task failed",
+          last_error: privateErrorFields(taskError).diagnostic_code || "proactive_task_failed",
           ...(!isEmptyTreeholeGeneration ? {
             payload: {
               ...(task.payload || {}),
               background_retry_count: failurePlan.attemptCount,
               background_retry_limit: failurePlan.retryLimit,
-              background_last_failure: trimText(taskError.message, 240),
+              background_last_failure: privateErrorFields(taskError).diagnostic_code || "background_task_failed",
               ...(task.type === PROACTIVE_ATTENTION_WAKEUP_TASK_TYPE ? {
                 proactive_attention_send_attempt_count: failurePlan.attemptCount,
-                proactive_attention_send_last_error: trimText(taskError.message, 240),
+                proactive_attention_send_last_error: "proactive_task_failed",
               } : {}),
               ...(taskError.proactiveAttentionSendDiagnostics ? {
                 proactiveAttentionSend: taskError.proactiveAttentionSendDiagnostics,
@@ -5324,7 +5319,7 @@ async function checkPendingMomentCandidates() {
         continue
       }
       failed += 1
-      console.error("moment candidate publish failed:", candidateError)
+      console.error("moment candidate publish failed:", privateErrorFields(candidateError))
       const failurePlan = planBackgroundFailure({
         type: "moment_candidate",
         previousAttempts: getMarkedRetryCount(candidate.last_error),
@@ -5480,7 +5475,7 @@ async function checkPendingMomentsForXiaoC() {
       completed += 1
     } catch (activityError) {
       failed += 1
-      console.error("moment xiaoc activity processing failed:", activityError)
+      console.error("moment xiaoc activity processing failed:", privateErrorFields(activityError))
       const failurePlan = planBackgroundFailure({
         type: "moment_xiaoc_activity",
         previousAttempts: getMarkedRetryCount(activity.decision_reason),
@@ -5759,7 +5754,9 @@ async function handleMemoryEmbeddingMaintenance(req, res) {
     }
     return res.status(405).json({ error: "Unsupported maintenance action" })
   } catch (error) {
-    const code = String(error?.code || error?.message || "EMBEDDING_MAINTENANCE_FAILED").split(":")[0].slice(0, 80)
+    const code = error?.code === "EMBEDDING_SCOPE_COUNT_MISMATCH" || error?.message === "EMBEDDING_SCOPE_COUNT_MISMATCH"
+      ? "EMBEDDING_SCOPE_COUNT_MISMATCH" : "EMBEDDING_MAINTENANCE_FAILED"
+    console.warn("EMBEDDING MAINTENANCE FAILED", privateErrorFields(error))
     const status = Number(error?.status) || (code === "EMBEDDING_SCOPE_COUNT_MISMATCH" ? 409 : 400)
     return res.status(status).json({ error: code, code })
   }
@@ -5813,7 +5810,7 @@ export default async function handler(req, res) {
         if (error?.code === "ATTACHMENT_NOT_FOUND") {
           return res.status(404).json({ error: "Attachment not found" })
         }
-        console.error("GENERATED FILE SIGN FAILED:", error)
+        console.error("GENERATED FILE SIGN FAILED:", privateErrorFields(error))
         return res.status(500).json({ error: "文件暂时无法下载" })
       }
     }
@@ -5848,9 +5845,9 @@ export default async function handler(req, res) {
           return res.status(409).json({ error: "小C的声音还没有配置好", code: error.code })
         }
         if (error?.code === "VOICE_TEXT_EMPTY" || error?.code === "VOICE_TEXT_TOO_LONG") {
-          return res.status(400).json({ error: error.message, code: error.code })
+          return res.status(400).json({ error: "private_memory_request_failed", code: error.code })
         }
-        console.error("MESSAGE VOICE PREPARE FAILED:", error)
+        console.error("MESSAGE VOICE PREPARE FAILED:", privateErrorFields(error))
         return res.status(500).json({ error: "语音暂时没有准备好" })
       }
     }
@@ -5896,12 +5893,12 @@ export default async function handler(req, res) {
             code: error.code,
             diagnostics: error?.diagnostics || null,
           })
-          return res.status(400).json({ error: error.message, code: error.code })
+          return res.status(400).json({ error: "private_memory_request_failed", code: error.code })
         }
         if (error?.code === "GROQ_NOT_CONFIGURED") {
           return res.status(409).json({ error: "语音识别还没有配置好", code: error.code })
         }
-        console.error("USER VOICE FAILED:", { code: error?.code || null, error: error?.message || String(error) })
+        console.error("USER VOICE FAILED:", privateErrorFields(error))
         return res.status(502).json({ error: "这段语音暂时没有听清楚" })
       }
     }
@@ -5962,7 +5959,7 @@ export default async function handler(req, res) {
           .catch(error => ({ failed: true, error_code: String(error?.code || "MEMORY_EVENT_REEVALUATION_FAILED").slice(0, 80) }))
         const memoryEmbeddings = isXiaoCMemorySemanticRetrievalEnabled(process.env)
           ? await reconcileMissingNativeEmbeddings({ client: supabase, provider: createXiaoCMemoryEmbeddingProvider({ env: process.env }), userId: APP_USER.defaultUserId, limit: 3 })
-            .catch(error => ({ failed: true, error_code: String(error?.code || error?.message || "EMBEDDING_RECONCILE_FAILED").split(":")[0].slice(0, 80) }))
+            .catch(error => ({ failed: true, error_code: privateErrorFields(error).diagnostic_code || "EMBEDDING_RECONCILE_FAILED" }))
           : { skipped: true, reason: "FLAG_OFF" }
         result = { proactive, momentCandidates, autonomousMoment, albumMoment, memoryEmbeddings, memoryEvents }
       } catch (error) {
@@ -5989,6 +5986,12 @@ export default async function handler(req, res) {
       }
       if (shouldRunObservabilityCleanup(new Date(finishedAt))) {
         await bestEffortCleanupObservability(supabase)
+        try {
+          const { error } = await supabase.rpc("xiaoc_trim_chat_turn_excerpts")
+          if (error) throw error
+        } catch (error) {
+          console.warn("CHAT TURN EXCERPT CLEANUP FAILED", privateErrorFields(error))
+        }
       }
       if (workerError) throw workerError
 
@@ -6075,7 +6078,7 @@ export default async function handler(req, res) {
               }).catch(error => {
                 console.warn("OWNED MEMORY EDIT EMBEDDING FAILED:", {
                   memory_id: result.memory_id,
-                  error_code: String(error?.code || error?.message || "EMBEDDING_FAILED").split(":")[0].slice(0, 80),
+                  error_code: privateErrorFields(error).diagnostic_code || "EMBEDDING_FAILED",
                 })
               }))
               return res.status(200).json({ source: "xiaoc-owned", ...result })
@@ -6091,7 +6094,12 @@ export default async function handler(req, res) {
             })
             return res.status(200).json({ source: "xiaoc-owned", ...result })
           } catch (error) {
-            const code = String(error?.message || error?.code || "OWNED_MEMORY_ACTION_FAILED")
+            const knownCodes = ["OWNED_MEMORY_NOT_FOUND", "OWNED_MEMORY_ID_REQUIRED", "OWNED_MEMORY_CONTENT_REQUIRED",
+              "OWNED_MEMORY_CONTENT_TOO_LONG", "OWNED_MEMORY_STALE_REVISION", "OWNED_MEMORY_REVISION_REQUIRED",
+              "OWNED_MEMORY_CATEGORY_INVALID", "OWNED_MEMORY_OPERATION_IDENTITY_REQUIRED", "OWNED_MEMORY_IDEMPOTENCY_KEY_REQUIRED",
+              "OWNED_MEMORY_OPERATION_IN_PROGRESS_OR_FAILED", "OWNED_MEMORY_IDEMPOTENT_RESULT_MISSING"]
+            const code = knownCodes.find(code => code === error?.code || code === error?.message) || "OWNED_MEMORY_ACTION_FAILED"
+            console.warn("OWNED MEMORY ACTION FAILED", { code, ...privateErrorFields(error) })
             const status = code.includes("NOT_FOUND") ? 404
               : code.includes("REQUIRED") || code.includes("INVALID") || code.includes("TOO_LONG") ? 400
                 : code.includes("STALE") ? 409 : 409
@@ -6179,7 +6187,9 @@ export default async function handler(req, res) {
               : buildWeMemoryResponse(memories, "xiaoc-owned")
           )
         } catch (error) {
-          const code = String(error?.message || error?.code || "OWNED_MEMORY_LIST_FAILED")
+          const code = error?.code === "OWNED_MEMORY_RETRIEVAL_TIME_INVALID"
+            ? "OWNED_MEMORY_RETRIEVAL_TIME_INVALID" : "OWNED_MEMORY_LIST_FAILED"
+          console.warn("OWNED MEMORY LIST FAILED", privateErrorFields(error))
           const status = code.includes("INVALID") ? 400 : 500
           return res.status(status).json({ error: code, code })
         }
@@ -6195,7 +6205,7 @@ export default async function handler(req, res) {
             : buildWeMemoryResponse(memories, "ombre-xiaoc")
         )
       } catch (error) {
-        console.error("we memory xiaoc endpoint failed:", error)
+        console.error("we memory xiaoc endpoint failed:", privateErrorFields(error))
 
         const [pinText, { data, error: supabaseError }] = await Promise.all([
           fetchPinnedMemoryText(user_id).catch(() => ""),
@@ -6209,7 +6219,7 @@ export default async function handler(req, res) {
 
         if (supabaseError) {
           return res.status(500).json({
-            error: supabaseError.message,
+            error: "private_memory_request_failed",
           })
         }
 
@@ -6279,7 +6289,7 @@ export default async function handler(req, res) {
 
         if (error) {
           return res.status(500).json({
-            error: error.message
+            error: "private_memory_request_failed"
           })
         }
 
@@ -6298,7 +6308,7 @@ export default async function handler(req, res) {
 
         if (error) {
           return res.status(500).json({
-            error: error.message
+            error: "private_memory_request_failed"
           })
         }
 
@@ -6323,7 +6333,7 @@ export default async function handler(req, res) {
           try {
             window = getDiaryDateContextWindow(targetDate, new Date(), DIARY_TIMEZONE)
           } catch (error) {
-            return res.status(400).json({ error: error.message })
+            return res.status(400).json({ error: "private_memory_request_failed" })
           }
 
           const formatted = formatDiaryDate(targetDate)
@@ -6452,7 +6462,7 @@ export default async function handler(req, res) {
 
         if (error) {
           return res.status(500).json({
-            error: error.message
+            error: "private_memory_request_failed"
           })
         }
 
@@ -6478,7 +6488,7 @@ export default async function handler(req, res) {
 
         if (error) {
           return res.status(500).json({
-            error: error.message,
+            error: "private_memory_request_failed",
           })
         }
 
@@ -6522,7 +6532,7 @@ export default async function handler(req, res) {
 
           if (existingError) {
             return res.status(500).json({
-              error: existingError.message,
+              error: "private_memory_request_failed",
             })
           }
 
@@ -6541,7 +6551,7 @@ export default async function handler(req, res) {
 
             if (clearError) {
               return res.status(500).json({
-                error: clearError.message,
+                error: "private_memory_request_failed",
               })
             }
           }
@@ -6559,7 +6569,7 @@ export default async function handler(req, res) {
 
           if (error) {
             return res.status(500).json({
-              error: error.message,
+              error: "private_memory_request_failed",
             })
           }
 
@@ -6579,7 +6589,7 @@ export default async function handler(req, res) {
               written: result.skipped ? 0 : result.written,
             })
           } catch (error) {
-            console.error("treehole nudge failed:", error)
+            console.error("treehole nudge failed:", privateErrorFields(error))
             return res.status(500).json({
               error: "treehole nudge failed",
             })
@@ -6600,7 +6610,7 @@ export default async function handler(req, res) {
 
           if (error) {
             return res.status(500).json({
-              error: error.message,
+              error: "private_memory_request_failed",
             })
           }
 
@@ -6653,7 +6663,7 @@ export default async function handler(req, res) {
 
         if (error) {
           return res.status(500).json({
-            error: error.message,
+            error: "private_memory_request_failed",
           })
         }
 
@@ -6693,7 +6703,7 @@ export default async function handler(req, res) {
 
         if (error) {
           return res.status(500).json({
-            error: error.message,
+            error: "private_memory_request_failed",
           })
         }
 
@@ -6741,7 +6751,7 @@ export default async function handler(req, res) {
           .is("archived_at", null)
           .order("created_at", { ascending: false })
 
-        if (error) return res.status(500).json({ error: error.message })
+        if (error) return res.status(500).json({ error: "private_memory_request_failed" })
 
         try {
           const signedUrls = await getAlbumSignedUrls(data || [])
@@ -6750,7 +6760,7 @@ export default async function handler(req, res) {
             normalizeAlbumAsset(item, signedUrls.get(item.storage_path))
           ))
         } catch (error) {
-          return res.status(500).json({ error: error.message || "Album image load failed" })
+          return res.status(500).json({ error: "private_memory_request_failed" })
         }
       }
 
@@ -6799,7 +6809,7 @@ export default async function handler(req, res) {
             asset: normalizeAlbumAsset(data, signedUrls.get(data.storage_path)),
           })
         } catch (error) {
-          return res.status(500).json({ error: error.message || "Album image upload failed" })
+          return res.status(500).json({ error: "private_memory_request_failed" })
         }
       }
 
@@ -6844,7 +6854,7 @@ export default async function handler(req, res) {
           .select()
           .maybeSingle()
 
-        if (error) return res.status(500).json({ error: error.message })
+        if (error) return res.status(500).json({ error: "private_memory_request_failed" })
         if (!data) return res.status(404).json({ error: "album asset not found" })
 
         if (data.access_scope !== "shared" || !data.enabled) {
@@ -6882,7 +6892,7 @@ export default async function handler(req, res) {
           .select("id")
           .maybeSingle()
 
-        if (error) return res.status(500).json({ error: error.message })
+        if (error) return res.status(500).json({ error: "private_memory_request_failed" })
         if (!data) return res.status(404).json({ error: "album asset not found" })
 
         await supabase
@@ -6917,7 +6927,7 @@ export default async function handler(req, res) {
 
         if (error) {
           return res.status(500).json({
-            error: error.message
+            error: "private_memory_request_failed"
           })
         }
 
@@ -6943,7 +6953,7 @@ export default async function handler(req, res) {
 
         if (error) {
           return res.status(500).json({
-            error: error.message
+            error: "private_memory_request_failed"
           })
         }
 
@@ -6972,13 +6982,13 @@ export default async function handler(req, res) {
 
           if (commentsError && commentsError.code !== "42P01") {
             return res.status(500).json({
-              error: commentsError.message
+              error: "private_memory_request_failed"
             })
           }
 
           if (xiaocActivitiesError && xiaocActivitiesError.code !== "42P01") {
             return res.status(500).json({
-              error: xiaocActivitiesError.message
+              error: "private_memory_request_failed"
             })
           }
 
@@ -7037,7 +7047,7 @@ export default async function handler(req, res) {
             )
           } catch (uploadError) {
             return res.status(500).json({
-              error: uploadError.message || "Moment image upload failed"
+              error: "private_memory_request_failed"
             })
           }
         }
@@ -7056,7 +7066,7 @@ export default async function handler(req, res) {
 
         if (error) {
           return res.status(500).json({
-            error: error.message
+            error: "private_memory_request_failed"
           })
         }
 
@@ -7070,7 +7080,7 @@ export default async function handler(req, res) {
               text: normalizedText,
             })
           } catch (activityError) {
-            console.error("moment xiaoc activity enqueue failed:", activityError)
+            console.error("moment xiaoc activity enqueue failed:", privateErrorFields(activityError))
           }
         }
 
@@ -7103,7 +7113,7 @@ export default async function handler(req, res) {
 
         if (error) {
           return res.status(500).json({
-            error: error.message
+            error: "private_memory_request_failed"
           })
         }
 
@@ -7170,7 +7180,7 @@ export default async function handler(req, res) {
 
         if (error) {
           return res.status(500).json({
-            error: error.message
+            error: "private_memory_request_failed"
           })
         }
 
@@ -7209,7 +7219,7 @@ export default async function handler(req, res) {
 
           if (parentError) {
             return res.status(500).json({
-              error: parentError.message
+              error: "private_memory_request_failed"
             })
           }
 
@@ -7235,7 +7245,7 @@ export default async function handler(req, res) {
 
         if (error) {
           return res.status(500).json({
-            error: error.message
+            error: "private_memory_request_failed"
           })
         }
 
@@ -7252,7 +7262,7 @@ export default async function handler(req, res) {
               parentCommentId: data.id,
             })
           } catch (replyError) {
-            console.error("moment xiaoc reply failed:", replyError)
+            console.error("moment xiaoc reply failed:", privateErrorFields(replyError))
           }
         }
 
@@ -7280,7 +7290,7 @@ export default async function handler(req, res) {
 
         if (error) {
           return res.status(500).json({
-            error: error.message
+            error: "private_memory_request_failed"
           })
         }
 
@@ -7303,7 +7313,7 @@ export default async function handler(req, res) {
 
     if (error) {
       return res.status(500).json({
-        error: error.message
+        error: "private_memory_request_failed"
       })
     }
 
@@ -7339,7 +7349,7 @@ export default async function handler(req, res) {
   } catch (err) {
 
     return res.status(500).json({
-      error: err.message
+      error: "private_memory_request_failed"
     })
 
   }

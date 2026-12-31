@@ -70,7 +70,7 @@ export default async function handler(req, res) {
 
     if (error) {
       return res.status(500).json({
-        error: error.message
+        error: "summarize_memory_request_failed"
       })
     }
 
@@ -94,7 +94,7 @@ export default async function handler(req, res) {
   } catch (err) {
 
     return res.status(500).json({
-      error: err.message
+      error: "summarize_memory_request_failed"
     })
   }
 }

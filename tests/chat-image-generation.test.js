@@ -124,7 +124,7 @@ test("provider failures are not retried", async () => {
       calls += 1
       return { ok: false, status: 502, json: async () => ({ error: { message: "failed" } }) }
     },
-  }), /failed/)
+  }), { code: "provider_http_error", status: 502, message: "Provider request rejected" })
   assert.equal(calls, 1)
 })
 
@@ -219,9 +219,9 @@ test("main chat tool definition is stable and keepalive does not receive it", ()
 
   const chat = fs.readFileSync(new URL("../api/chat.js", import.meta.url), "utf8")
   const keepaliveStart = chat.indexOf("req.body?.action === BP1_CACHE_KEEPALIVE_TASK_TYPE")
-  const keepaliveEnd = chat.indexOf("const existingClientTurn", keepaliveStart)
+  const keepaliveEnd = chat.indexOf(`if (req.identity?.actorType !== "authenticated_user"`, keepaliveStart)
   assert.doesNotMatch(chat.slice(keepaliveStart, keepaliveEnd), /buildMainChatImageToolOptions|generateChatImage/)
-  assert.match(chat, /metadata: \{[\s\S]*attachments\.length \? \{ attachments \}/)
+  assert.match(chat, /p_metadata: \{[\s\S]*attachments\.length \? \{ attachments \}/)
   assert.match(chat, /tool_choice: "none"/)
 })
 
@@ -231,7 +231,7 @@ test("mobile renders persisted generated images through the existing chat image 
   assert.match(app, /hydrateGeneratedImageAttachments/)
   assert.match(app, /isImageAttachment\(attachment\)/)
   assert.match(app, /<ChatMessageImage/)
-  assert.match(history, /metadata: item\.metadata \|\| \{\}/)
+  assert.match(history, /metadata: privateHistoryMetadata\(item\.metadata\)/)
 })
 
 test("execution reports success only with an uploaded attachment and preserves it as historical evidence", async () => {

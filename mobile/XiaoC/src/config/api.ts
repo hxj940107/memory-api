@@ -118,6 +118,13 @@ export async function apiJson<T>(
       status: response.status,
       code,
       retryable,
+      ...(path === "/api/chat" && typeof data?.turn_state === "string" ? {
+        chatTurn: {
+          turn_state: data.turn_state,
+          conversation_id: data.conversation_id,
+          user_message_id: data.user_message_id,
+        },
+      } : {}),
     });
   }
 

@@ -56,17 +56,23 @@ function response(status, data, cookie = "") {
 {
   const search = `[Ombre Brain - 相关记忆]\n午餐: 她今天中午吃了咖喱牛肉\n---\n旅行: 她去年独自去了日本旅行`
   const suppressed = evaluateDynamicMemorySearchText(search, [], {
-    recentTexts: ["她今天中午吃了咖喱牛肉，味道很好"],
+    recentTexts: ["她今天中午吃了咖喱牛肉"],
     currentMessage: "我准备午休了",
   })
   assert.doesNotMatch(suppressed.text, /咖喱牛肉/)
   assert.match(suppressed.text, /日本旅行/)
 
   const restored = evaluateDynamicMemorySearchText(search, [], {
-    recentTexts: ["她今天中午吃了咖喱牛肉，味道很好"],
+    recentTexts: ["她今天中午吃了咖喱牛肉"],
     currentMessage: "我又想起今天中午的咖喱牛肉了",
   })
   assert.match(restored.text, /咖喱牛肉/)
+
+  const differentStatement = evaluateDynamicMemorySearchText(search, [], {
+    recentTexts: ["她今天中午吃了咖喱牛肉的同事推荐的沙拉，并没有吃牛肉"],
+    currentMessage: "我准备午休了",
+  })
+  assert.match(differentStatement.text, /咖喱牛肉/)
 }
 
 {

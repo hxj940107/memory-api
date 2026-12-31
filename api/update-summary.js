@@ -1,3 +1,4 @@
+import { privateErrorFields, providerHttpError } from "../lib/privateDiagnostics.js"
 import { commitConversationSummary } from "../lib/conversationPersistence.js";
 import { createClient } from "@supabase/supabase-js";
 import { buildClaudeRequest } from "../lib/claudeRequest.js";
@@ -90,7 +91,7 @@ async function updateSummaryWithClaude(
     })
 
     if (!response.ok) {
-      throw new Error(data?.error?.message || "Claude Summary Failed");
+      throw providerHttpError(response.status);
     }
 
     if (!summary) {
@@ -123,7 +124,7 @@ async function updateSummaryWithClaude(
       maxTokens: SUMMARY_OUTPUT_MAX_TOKENS,
       success: false,
       durationMs: Date.now() - startedAt,
-      error: error?.message || "Unknown error"
+      ...privateErrorFields(error)
     })
     throw error
   }
@@ -169,7 +170,7 @@ export default async function handler(req, res) {
       .maybeSingle();
 
     if (summaryError) {
-      return res.status(500).json({ error: summaryError.message });
+      return res.status(500).json({ error: "summary_request_failed" });
     }
 
     const oldSummary = summaryRow?.summary || "";
@@ -231,7 +232,7 @@ export default async function handler(req, res) {
     const { data: messages, error: messageError } = await query;
 
     if (messageError) {
-      return res.status(500).json({ error: messageError.message });
+      return res.status(500).json({ error: "summary_request_failed" });
     }
 
     if (!messages?.length) {
@@ -251,7 +252,7 @@ export default async function handler(req, res) {
       .order("created_at", { ascending: false })
       .limit(33)
     if (latestError) {
-      return res.status(500).json({ error: latestError.message })
+      return res.status(500).json({ error: "summary_request_failed" })
     }
     const recentSelection = selectTokenAwareRecentHistory(
       (latestMessages || []).reverse().map(message => ({
@@ -299,7 +300,7 @@ export default async function handler(req, res) {
       .eq("conversation_id", conversation_id)
       .maybeSingle()
     if (checkpointError) {
-      return res.status(500).json({ error: checkpointError.message })
+      return res.status(500).json({ error: "summary_request_failed" })
     }
     if (
       (checkpointRow?.last_summarized_at ?? null) !== (summaryRow?.last_summarized_at ?? null)
@@ -386,8 +387,8 @@ export default async function handler(req, res) {
       }
     });
   } catch (err) {
-    console.error("UPDATE SUMMARY ERROR:", err);
+    console.error("UPDATE SUMMARY ERROR:", privateErrorFields(err));
 
-    return res.status(500).json({ error: err.message, stack: err.stack });
+    return res.status(500).json({ error: "summary_request_failed" });
   }
 }

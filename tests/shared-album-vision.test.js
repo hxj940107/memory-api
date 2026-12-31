@@ -48,10 +48,10 @@ test('chat tool loop delivers original pixels to the existing model and stops fu
  const browse={role:'assistant',tool_calls:[{id:'browse',function:{name:'shared_album',arguments:JSON.stringify({action:'browse',query:'长滩岛 落日'})}}]}
  const view={role:'assistant',tool_calls:[{id:'view',function:{name:'shared_album',arguments:JSON.stringify({action:'view',asset_ids:[1]})}}]}
  await vm.runInNewContext(`(async()=>{${loop}})()`,{
- llm:{raw:{choices:[{message:browse}]}},reply:'',selectedChatAlbum:null,albumSeen:new Map(),albumMessages:[],
+ historyTurn:null,sentAlbumAttachments:[],llm:{raw:{choices:[{message:browse}]}},reply:'',selectedChatAlbum:null,albumSeen:new Map(),albumMessages:[],
  supabase:c,user_id:'owner',history:[],message:'看看长滩岛拍的落日',executeSharedAlbumTool,albumReplyState,mayPublishAlbum:()=>false,
  buildAlbumVisionMessage,selectedChatModel:'fixture',mainChatOptions:{},mainChatLlmCalls:[],
- callLLM:async(messages,model,options)=>{requests.push({messages,options});return requests.length===1?{raw:{choices:[{message:view}]}}:{reply:'照片里的落日'}},
+ callChatModel:async(messages,model,options)=>{requests.push({messages,options});return requests.length===1?{raw:{choices:[{message:view}]}}:{reply:'照片里的落日'}},
  })
  assert.equal(requests.length,2)
  assert.ok(requests[1].messages.some(m=>Array.isArray(m.content)&&m.content.some(p=>p.type==='image_url')))

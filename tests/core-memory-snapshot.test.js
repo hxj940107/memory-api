@@ -170,7 +170,14 @@ const pinsB = pinsA.map((item, index) =>
   assert.doesNotMatch(chat, /trimList\(coreMemorySnapshot\.snapshot/)
 
   const summary = fs.readFileSync("api/summary.js", "utf8")
-  assert.match(summary, /\.update\(\{[\s\S]*summary: null/)
+  assert.match(summary, /commitConversationSummary\(supabase, \{[\s\S]*reset: true/)
+  const consistency = fs.readFileSync("supabase_xiaoc_dialogue_consistency.sql", "utf8")
+  const reset = consistency.slice(consistency.indexOf("if p_reset or"), consistency.indexOf("  else"))
+  assert.match(reset, /summary = excluded.summary/)
+  const writer = fs.readFileSync("lib/conversationPersistence.js", "utf8")
+  assert.match(writer, /summary = null[\s\S]*p_summary: summary/)
+  assert.match(writer, /p_reset: reset/)
+  assert.doesNotMatch(reset, /core_memory_snapshot/)
   assert.doesNotMatch(summary, /\.from\("conversation_summary"\)\s*\.delete\(\)/)
 }
 

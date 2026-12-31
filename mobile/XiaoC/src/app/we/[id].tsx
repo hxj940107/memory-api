@@ -66,10 +66,12 @@ export default function WeMemoryDetailScreen() {
     setSaving(true);
     try {
       const result = await apiJson<{
-        memory_id: string;
-        canonical_content: string;
-        revision: number;
-        pinned: boolean;
+        memory_id?: string;
+        canonical_content?: string;
+        revision?: number;
+        pinned?: boolean;
+        bucket_id?: string;
+        content?: string;
       }>("/api/memory", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -85,12 +87,21 @@ export default function WeMemoryDetailScreen() {
         }),
       });
 
-      setMemoryId(result.memory_id);
-      setContent(result.canonical_content);
-      setDraftContent(result.canonical_content);
-      setCategory(draftCategory);
-      setRevision(result.revision);
-      setPinned(Boolean(result.pinned));
+      if (result.memory_id && typeof result.canonical_content === "string" && typeof result.revision === "number") {
+        setMemoryId(result.memory_id);
+        setContent(result.canonical_content);
+        setDraftContent(result.canonical_content);
+        setCategory(draftCategory);
+        setRevision(result.revision);
+        setPinned(Boolean(result.pinned));
+      } else if (result.bucket_id === memoryId && typeof result.content === "string") {
+        // The legacy editor only commits the body.
+        setContent(result.content);
+        setDraftContent(result.content);
+        setDraftCategory(category);
+      } else {
+        throw new Error("memory_edit_response_invalid");
+      }
       setEditing(false);
       showNotice("已保存");
     } catch (error) {

@@ -158,7 +158,7 @@ test("Owned snapshot storage is separate, atomic, service-only, and lifecycle-in
 test("chat keeps Owned Core in the stable prefix and passes its IDs only as retrieval exclusions", () => {
   const chat = fs.readFileSync("api/chat.js", "utf8")
   assert.match(chat, /initializeOwnedSnapshot:[\s\S]*initializeOwnedCoreMemorySnapshot/)
-  assert.match(chat, /excludedMemoryIds: coreMemorySnapshot\.sourceMemoryIds \|\| \[\]/)
+  assert.match(chat, /excludedMemoryIds: \[\s*\.\.\.\(coreMemorySnapshot\.sourceMemoryIds \|\| \[\]\),\s*\.\.\.Object\.values\(addressPreferences/)
   assert.match(chat, /coreMemorySnapshot: `【Identity｜人格层】[\s\S]*\$\{injectedPinMemory\}`/)
   assert.match(chat, /buildCachedPromptMessages/)
 })

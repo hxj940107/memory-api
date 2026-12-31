@@ -1,3 +1,4 @@
+import { privateErrorFields } from "../lib/privateDiagnostics.js"
 import { createClient } from '@supabase/supabase-js'
 import { requireRequestIdentity } from '../lib/requestIdentity.js'
 import { GENERATED_FILES_BUCKET } from '../lib/generatedFiles.js'
@@ -53,7 +54,7 @@ export default async function handler(req, res) {
 
       if (error) {
         return res.status(500).json({
-          error: error.message
+          error: "add_message_request_failed"
         })
       }
 
@@ -62,7 +63,7 @@ export default async function handler(req, res) {
           .from(GENERATED_FILES_BUCKET)
           .remove([voiceAsset.storage_path])
         if (voiceCleanupError) {
-          console.error("MESSAGE VOICE CLEANUP FAILED:", voiceCleanupError)
+          console.error("MESSAGE VOICE CLEANUP FAILED:", privateErrorFields(voiceCleanupError))
         }
       }
 
@@ -123,7 +124,7 @@ export default async function handler(req, res) {
         })
 
       if (conversationError) {
-        console.error(conversationError)
+        console.error(privateErrorFields(conversationError))
       }
 
     }
@@ -136,7 +137,7 @@ export default async function handler(req, res) {
           userMessageCreatedAt: data[0].created_at,
         })
       } catch (error) {
-        console.error("user conversation state update failed:", error)
+        console.error("user conversation state update failed:", privateErrorFields(error))
       }
     }
 
@@ -148,7 +149,7 @@ export default async function handler(req, res) {
   } catch (err) {
 
     return res.status(500).json({
-      error: err.message
+      error: "add_message_request_failed"
     })
 
   }

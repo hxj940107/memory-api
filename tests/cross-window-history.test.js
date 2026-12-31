@@ -90,7 +90,7 @@ function runChatToolBranch({ currentMessage, response, db, own = true, tools = [
     supabase: db, messages: [{ role: "user", content: currentMessage }],
     console: { log() {}, error() {} }, CROSS_WINDOW_HISTORY_TOOL, buildCrossWindowToolTurn,
     canOfferCrossWindowHistory: args => canOfferCrossWindowHistory({ ...args, env: flag }),
-    callLLM: async (messages, _model, options) => {
+    callChatModel: async (messages, _model, options) => {
       model.push({ messages, options: { ...options } })
       return model.length === 1
         ? { raw: { choices: [{ message: response }] }, reply: response.content }

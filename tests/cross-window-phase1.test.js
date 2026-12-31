@@ -32,6 +32,7 @@ function chatView(postJson, overrides = {}) {
     audioLifecycleMountedRef: ref(true),
     historySyncFocusedRef: ref(true),
     pendingReplyClientIdRef: ref(null),
+    statusProbeClientIdRef: ref(null),
     conversationTitleInitializedRef: ref(true),
     latestCloudMessageIdRef: ref(null),
     APP_USER_ID: "fixture-owner",
@@ -73,13 +74,15 @@ const reply = id => ({
 })
 
 test("a late A response cannot change B even when B finishes first", async () => {
-  const a = deferred(), b = deferred()
+  const a = deferred(), b = deferred(), aStarted = deferred()
   const requests = []
   const view = chatView(async (_path, body) => {
     requests.push(body.conversation_id)
+    if (body.conversation_id === "A") aStarted.resolve()
     return body.conversation_id === "A" ? a.promise : b.promise
   })
   const sendA = view.submit({ id: "local-a", text: "A" })
+  await aStarted.promise
   view.switchTo("B")
   const sendB = view.submit({ id: "local-b", text: "B" })
   b.resolve(reply("B"))
@@ -90,7 +93,8 @@ test("a late A response cannot change B even when B finishes first", async () =>
   assert.deepEqual(requests, ["A", "B"])
   assert.equal(view.ctx.conversationIdRef.current, "B")
   assert.deepEqual(view.state.messages.map(item => item.id), ["reply-B"])
-  assert.deepEqual(view.state.localWrites, ["B"])
+  assert.equal(view.state.localWrites.at(-1), "B")
+  assert.equal(view.state.localWrites.filter(id => id === "A").length, 1)
   assert.equal(view.state.typing, false)
 })
 
@@ -146,6 +150,7 @@ test("silent history refresh reads the open draft, independent of the restore po
     historySyncFocusedRef: ref(true),
     historyLocationModeRef: ref(false),
     pendingReplyClientIdRef: ref(null),
+    statusProbeClientIdRef: ref(null),
     latestCloudMessageIdRef: ref(null),
     incomingConversationId: undefined,
     shouldStartNewChat: true,

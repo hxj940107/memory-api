@@ -32,7 +32,7 @@ test("voice modality reaches current and recent chat context without inventing a
   const chat = fs.readFileSync("api/chat.js", "utf8")
   assert.match(chat, /formatUserVoiceForPrompt\(content, item\.metadata\?\.userVoice\)/)
   assert.match(chat, /formatUserVoiceForPrompt\([\s\S]*userMessage,[\s\S]*userVoice,[\s\S]*current: true/)
-  assert.match(chat, /不得声称听出了她的音色、语速、停顿、笑声、哭腔、疲惫、撒娇/)
+  assert.match(fs.readFileSync("lib/mainChatFixedRules.js", "utf8"), /不得声称听出了她的音色、语速、停顿、笑声、哭腔、疲惫、撒娇/)
 })
 
 test("user voice metadata requires a complete private asset", () => {

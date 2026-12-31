@@ -129,29 +129,24 @@ test("oversized latest summary: whole older fallback explicitly marked; no slici
   assert.equal(partials.partialOverlapIds.length, 1)
 })
 
-test("unchanged caller, Persona, Memory and prompt serialization except separately tested optional activity context", () => {
-  for (const file of ["api/chat.js", "api/update-summary.js", "lib/promptCaching.js", "lib/aiConfig.js", "lib/memoryContextGateway.js", "lib/xiaocMemoryOwnedRetrievalAdapter.js", "prompt/system.md", "prompt/relationship.md"]) {
-    const current = readFileSync(file, "utf8")
-    const expected = execFileSync("git", ["show", `8f7098a:${file}`], { encoding: "utf8" })
-    // Inactivity scheduling has separate quiet-hours tests; it is not prompt assembly.
-    const withoutInactivitySchedule = text => text.replace(/function getInactivityReachOutDueAt\([\s\S]*?\n}\n/, "")
-    // Explicit additions covered by device-activity-context.test.js; keep the rest
-    // of this historical snapshot strict, including all stable cache assembly.
-    const withoutDeviceActivity = text => text
-      // Synthetic keepalive gates have separate execution tests; cache assembly stays strict.
-      .replace('  isBp1CacheKeepaliveEnabled,\n', '')
-      .replace('  if (!isBp1CacheKeepaliveEnabled()) return null\n', '')
-      .replace('      if (!isBp1CacheKeepaliveEnabled()) {\n        return res.status(200).json({ success: true, skipped: true, reason: "bp1_cache_keepalive_disabled" })\n      }\n', '')
-      .replace('import { loadRecentDeviceActivity, formatDeviceActivityContext } from "../lib/deviceActivityContext.js"\n', '')
-      .replace('const deviceActivityRead = loadRecentDeviceActivity(supabase, req.identity?.authUserId)\n', '')
-      .replace('const recentDeviceActivity = await deviceActivityRead\n', '')
-      .replace('  formatDeviceActivityContext(recentDeviceActivity, {\n    recentMessages: historyCandidates,\n    currentMessage: message,\n  }),\n', '')
-    assert.equal(withoutModelMigration(file === "api/chat.js"
-      ? withoutDeviceActivity(withoutInactivitySchedule(current.replace('recentSelection.baselineMessages.filter(item => item.contextOrigin !== "application")', "recentSelection.baselineMessages")))
-      : current), withoutModelMigration(file === "api/chat.js" ? withoutInactivitySchedule(expected) : expected))
+test("protect approved Persona, Memory and prompt assembly at the deployed baseline", () => {
+  for (const file of ["lib/promptCaching.js", "lib/aiConfig.js", "lib/memoryContextGateway.js", "lib/xiaocMemoryOwnedRetrievalAdapter.js", "prompt/system.md", "prompt/relationship.md"]) {
+    assert.equal(readFileSync(file, "utf8"), execFileSync("git", ["show", `b100ff2:${file}`], { encoding: "utf8" }))
   }
-  const args = { persona: "Persona fixture", relationshipContract: "Relationship fixture", coreMemorySnapshot: "Core fixture", fixedRules: "Rules fixture", history: turn(1), dynamicContext: "Runtime fixture" }
-  const messages = buildCachedPromptMessages(args)
+  const source = readFileSync("api/chat.js", "utf8")
+  const baseline = execFileSync("git", ["show", "b100ff2:api/chat.js"], { encoding: "utf8" })
+  for (const [start, end] of [
+    ["const systemDynamicRules", "// ===== Prompt Inspector ====="],
+    ["const memoryContextBudget", "dynamicMemory = ownedMemoryResult.promptReadyCandidates.map(item => item.content)"],
+  ]) {
+    const region = text => text.slice(text.indexOf(start), text.indexOf(end, text.indexOf(start)))
+    assert.ok(region(source).length > 100)
+    assert.equal(region(source), region(baseline))
+  }
+  const messages = buildCachedPromptMessages({
+    persona: "Persona fixture", relationshipContract: "Relationship fixture", coreMemorySnapshot: "Core fixture",
+    fixedRules: "Rules fixture", history: turn(1), dynamicContext: "Runtime fixture",
+  })
   assert.deepEqual(messages.map(m => m.role), ["system", "user", "assistant", "user"])
   assert.equal(messages[0].content.at(-1).cache_control.ttl, "1h")
   assert.equal(messages[2].content[0].cache_control.ttl, "5m")

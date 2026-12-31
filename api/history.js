@@ -1,3 +1,4 @@
+import { privateErrorFields, privateHistoryMetadata } from "../lib/privateDiagnostics.js"
 import { createClient } from "@supabase/supabase-js"
 import { requireRequestIdentity } from "../lib/requestIdentity.js"
 import { getLatestHistoryMessage } from "../lib/latestHistory.js"
@@ -137,7 +138,7 @@ async function getMessageContext({ user_id, conversation_id, target_id }) {
     id: item.id,
     role: item.role,
     content: item.content,
-    metadata: item.metadata || {},
+    metadata: privateHistoryMetadata(item.metadata),
     created_at: item.created_at,
   }))
 }
@@ -261,7 +262,7 @@ export default async function handler(req, res) {
 
     if (error) {
       return res.status(500).json({
-        error: error.message
+        error: "history_request_failed"
       })
     }
 
@@ -272,17 +273,17 @@ export default async function handler(req, res) {
           id: item.id,
           role: item.role,
           content: item.content,
-          metadata: item.metadata || {},
+          metadata: privateHistoryMetadata(item.metadata),
           created_at: item.created_at
         }))
     )
 
   } catch (err) {
 
-    console.error(err)
+    console.error("HISTORY REQUEST FAILED", privateErrorFields(err))
 
     return res.status(Number(err.status) || 500).json({
-      error: err.message
+      error: err.status === 400 ? "invalid_history_request" : err.status === 404 ? "message_not_found" : "history_request_failed"
     })
 
   }

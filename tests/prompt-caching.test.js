@@ -160,15 +160,15 @@ import { MAIN_CHAT_FIXED_RULES } from "../lib/mainChatFixedRules.js"
     chat,
     /const generatedFileChatOptions = buildGeneratedFileChatOptions\(generatedFileRequest, cid\)/
   )
-  assert.match(chat, /callLLM\(messages, selectedChatModel, initialChatOptions\)/)
-  assert.match(chat, /callLLM\(searchedMessages, selectedChatModel, historyToolOffered\s*\? \{ \.\.\.mainChatOptions, tools: \[\], tool_choice: "none" \}\s*: mainChatOptions\)/)
+  assert.match(chat, /callChatModel\(messages, selectedChatModel, initialChatOptions\)/)
+  assert.match(chat, /callChatModel\(searchedMessages, selectedChatModel, historyToolOffered\s*\? \{ \.\.\.mainChatOptions, tools: \[\], tool_choice: "none" \}\s*: mainChatOptions\)/)
   assert.match(chat, /buildCachedPromptMessages\(\{/)
   assert.match(chat, /relationshipContract: relationshipPrompt/)
   assert.match(chat, /systemDynamicRules,/)
   assert.match(chat, /foldedHistory: summaryMemory/)
   assert.match(chat, /history: promptHistory/)
   assert.doesNotMatch(chat, /role: "system",\s*content: `【Web Search｜联网搜索】/)
-  assert.doesNotMatch(chat, /callLLM\([\s\S]{0,300}AI_MODELS\.imageDescription,[\s\S]{0,100}session_id/)
+  assert.doesNotMatch(chat, /callChatModel\([\s\S]{0,300}AI_MODELS\.imageDescription,[\s\S]{0,100}session_id/)
 }
 
 console.log("prompt caching tests passed")

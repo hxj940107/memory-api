@@ -21,7 +21,7 @@ export default async function handler(req, res) {
 
     if (error) {
       return res.status(500).json({
-        error: error.message,
+        error: "conversations_request_failed",
       });
     }
 
@@ -52,7 +52,7 @@ export default async function handler(req, res) {
     return res.status(200).json(conversations);
   } catch (err) {
     return res.status(500).json({
-      error: err.message,
+      error: "conversations_request_failed",
     });
   }
 }

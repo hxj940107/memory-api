@@ -240,11 +240,11 @@ test("chat persistence, history restore, and signed download use attachment meta
   const app = fs.readFileSync(new URL("../mobile/XiaoC/src/app/chat.tsx", import.meta.url), "utf8")
 
   assert.match(chat, /attachments\.length \? \{ attachments \} : \{\}/)
-  assert.match(chat, /const assistantMessageId = await saveMessage\([\s\S]*attachments\.length \? \{ attachments \} : \{\}/)
+  assert.match(chat, /const completion = await transitionChatTurn\(supabase, turnKey, "complete"[\s\S]*attachments\.length \? \{ attachments \} : \{\}/)
   assert.match(chat, /GENERATED FILE CREATE FAILED:[\s\S]*整理好的内容我先放在这里/)
   assert.match(chat, /if \(!isGeneratedFileOutputComplete\(llm\.finishReason\)\)[\s\S]*else try[\s\S]*createGeneratedAttachment/)
   assert.match(chat, /没有把它当成完整文件交付/)
-  assert.match(history, /metadata: item\.metadata \|\| \{\}/)
+  assert.match(history, /metadata: privateHistoryMetadata\(item\.metadata\)/)
   assert.match(download, /signGeneratedAttachmentDownload/)
   assert.match(download, /type === "generated_file"/)
   assert.match(app, /"\/api\/memory"[\s\S]*type: "generated_file"[\s\S]*action: "sign_download"/)
