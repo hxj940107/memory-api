@@ -1,5 +1,6 @@
 import { privateErrorFields, providerHttpError } from "../lib/privateDiagnostics.js"
 import { commitSharedWorkingContext, mergeMessageMetadata } from "../lib/conversationPersistence.js"
+import { classifyConversationEvidence, isLocalConversationEvidence } from "../lib/conversationEvidence.js"
 import { isMomentSourceGrounded, isMomentImageGrounded } from "../lib/momentNarration.js"
 import { generateAssociationCues } from "../lib/memoryAssociationShadow.js"
 import { normalizeMomentCandidateForPublish } from "../lib/momentEventTime.js"
@@ -963,7 +964,7 @@ async function getManualDiaryContext(userId, window) {
 
   if (error) throw error
 
-  const messages = (data || []).map(message => {
+  const messages = (data || []).filter(isLocalConversationEvidence).map(message => {
     const content = trimText(normalizeAssistantOutput(message), 900)
     const imageDescription = trimText(message.metadata?.imageDescription || "", 240)
     return {
@@ -1109,7 +1110,7 @@ ${trimText(userComment, 160)}
   return normalizeMomentComment(data)
 }
 
-async function createXiaoCCommentForUserMoment({ user_id, moment_id, text, imageUrl }) {
+async function generateXiaoCCommentForUserMoment({ text, imageUrl }) {
   const rawReply = await callSmallLLM([
     {
       role: "system",
@@ -1130,27 +1131,7 @@ async function createXiaoCCommentForUserMoment({ user_id, moment_id, text, image
   ], { requestPurpose: "moment_user_comment_generation" })
   const content = cleanMomentReply(rawReply)
 
-  if (!content || isBadMomentReplyTone(content)) return null
-
-  const { data, error } = await supabase
-    .from("moment_comments")
-    .insert({
-      user_id,
-      moment_id,
-      author_type: "xiaoc",
-      author_name: "小C",
-      content,
-      parent_id: null,
-    })
-    .select()
-    .single()
-
-  if (error) {
-    console.error("moment user post reply save failed:", privateErrorFields(error))
-    return null
-  }
-
-  return normalizeMomentComment(data)
+  return content && !isBadMomentReplyTone(content) ? content : null
 }
 
 async function enqueueMomentForXiaoC({ user_id, moment_id, text }) {
@@ -1183,7 +1164,7 @@ async function enqueueMomentForXiaoC({ user_id, moment_id, text }) {
 async function getRecentMomentChatContext(user_id) {
   const { data, error } = await supabase
     .from("messages")
-    .select("role,content,created_at,imageDescription:metadata->imageDescription")
+    .select("role,content,created_at,imageDescription:metadata->imageDescription,crossWindowHistoryDerived:metadata->crossWindowHistoryDerived")
     .eq("user_id", user_id)
     .in("role", ["user", "assistant"])
     .order("created_at", { ascending: false })
@@ -1192,6 +1173,7 @@ async function getRecentMomentChatContext(user_id) {
   if (error) throw error
 
   return (data || [])
+    .filter(isLocalConversationEvidence)
     .reverse()
     .map((message) => {
       const imageContext = message.imageDescription
@@ -1378,64 +1360,39 @@ ${trimText(recentChat, 1800) || "最近没有可用聊天上下文"}
   return parseMomentDecision(retryRaw)
 }
 
+async function commitMomentActivity(activity, action, { content = null, conversationId = null } = {}) {
+  const { data, error } = await supabase.rpc("xiaoc_commit_moment_activity", {
+    p_activity_id: activity.id,
+    p_user_id: activity.user_id,
+    p_claimed_at: activity.claimedAt,
+    p_action: action,
+    p_content: content,
+    p_conversation_id: conversationId,
+  })
+  if (error) throw error
+  if (!["applied", "already_applied", "ready", "stale"].includes(data?.status)) {
+    throw Object.assign(new Error("moment_activity_receipt_invalid"), { code: "MOMENT_ACTIVITY_RECEIPT_INVALID" })
+  }
+  return data
+}
+
 async function applyXiaoCMomentDecision({ activity, moment, decision }) {
-  const shouldLike = decision === "like" || decision === "like_and_comment"
-  const shouldComment = decision === "comment" || decision === "like_and_comment"
-  let likedAt = activity.liked_at || null
-  let commentId = activity.comment_id || null
-  let executionNote = ""
-
-  if (shouldLike && !likedAt) {
-    const { data: currentMoment, error: currentMomentError } = await supabase
-      .from("moment_entries")
-      .select("likes")
-      .eq("user_id", activity.user_id)
-      .eq("id", moment.id)
-      .maybeSingle()
-
-    if (currentMomentError) throw currentMomentError
-
-    const currentLikes = Math.max(0, Number(currentMoment?.likes || 0))
-    const nextLikes = currentLikes + 1
-    const { error: likeError } = await supabase
-      .from("moment_entries")
-      .update({ likes: nextLikes })
-      .eq("user_id", activity.user_id)
-      .eq("id", moment.id)
-
-    if (likeError) throw likeError
-
-    likedAt = new Date().toISOString()
-    const { error: likedAtError } = await supabase
-      .from("moment_xiaoc_activity")
-      .update({ liked_at: likedAt, updated_at: new Date().toISOString() })
-      .eq("id", activity.id)
-
-    if (likedAtError) throw likedAtError
+  if (!activity.liked_at && (decision === "like" || decision === "like_and_comment")) {
+    const like = await commitMomentActivity(activity, "like")
+    if (like.status === "stale") return null
   }
 
-  if (shouldComment && !commentId) {
-    const comment = await createXiaoCCommentForUserMoment({
-      user_id: activity.user_id,
-      moment_id: moment.id,
+  if (!activity.comment_id && (decision === "comment" || decision === "like_and_comment")) {
+    const content = await generateXiaoCCommentForUserMoment({
       text: moment.text || "",
       imageUrl: parseMomentImage(moment.image_key).image,
     })
-
-    if (comment?.id) {
-      commentId = comment.id
-      const { error: commentIdError } = await supabase
-        .from("moment_xiaoc_activity")
-        .update({ comment_id: commentId, updated_at: new Date().toISOString() })
-        .eq("id", activity.id)
-
-      if (commentIdError) throw commentIdError
-    } else {
-      executionNote = "评论生成未通过语气过滤，未公开评论"
-    }
+    if (!content) return { executionNote: "评论生成未通过语气过滤，未公开评论" }
+    const comment = await commitMomentActivity(activity, "comment", { content })
+    if (comment.status === "stale") return null
   }
 
-  return { likedAt, commentId, executionNote }
+  return { executionNote: "" }
 }
 
 async function enqueueProactiveTask({
@@ -1602,6 +1559,7 @@ ${trimText(pinMemory, 1800) || "暂无额外记忆"}
 async function generatePlanFollowUpMessage({ user_id, task }) {
   const pinMemory = await fetchPinnedMemoryText(user_id).catch(() => "")
   const payload = task.payload || {}
+  const assistantReply = await loadProactiveFallbackReply(task)
   const raw = await callSmallLLM(
     [
       {
@@ -1630,7 +1588,7 @@ ${trimText(pinMemory, 1800) || "暂无额外记忆"}
         role: "user",
         content: `
 她之前说：${trimText(payload.user_message, 600)}
-当时你回复：${trimText(payload.assistant_reply, 500)}
+当时你回复：${assistantReply}
 需要回访的事：${trimText(payload.event, 120)}
 回访原因：${trimText(task.reason, 240)}
 
@@ -1688,7 +1646,7 @@ async function getRecentInactivityContext(task) {
     ...message,
     content: normalizeAssistantOutput(message),
   }))
-  const messages = allMessages.slice(-6)
+  const messages = allMessages.filter(isLocalConversationEvidence).slice(-6)
   const fallback = task.payload?.last_conversation_state || "open"
   const latestActiveContext = [...allMessages].reverse()
     .map(message => normalizeActiveConversationContext(
@@ -1696,7 +1654,7 @@ async function getRecentInactivityContext(task) {
     ))
     .find(Boolean) || { items: [] }
   const recentProactiveMessages = allMessages
-    .filter(message => message.role === "assistant" && message.metadata?.proactive)
+    .filter(message => message.role === "assistant" && message.metadata?.proactive && isLocalConversationEvidence(message))
     .slice(-5)
     .map(message => trimText(message.content, 90))
     .filter(Boolean)
@@ -1707,6 +1665,20 @@ async function getRecentInactivityContext(task) {
     mentionPreferencesPrompt: formatMentionPreferences(latestActiveContext),
     recentProactiveMessages,
   }
+}
+
+async function loadProactiveFallbackReply(task) {
+  const id = task.payload?.assistant_message_id
+  if (!id || !task.conversation_id || !task.payload?.assistant_reply) return ""
+  const { data, error } = await supabase.from("messages")
+    .select("role,content,crossWindowHistoryDerived:metadata->crossWindowHistoryDerived")
+    .eq("user_id", task.user_id)
+    .eq("conversation_id", task.conversation_id)
+    .eq("id", id)
+    .eq("role", "assistant")
+    .maybeSingle()
+  if (error || !data || !isLocalConversationEvidence(data)) return ""
+  return trimText(normalizeAssistantOutput(data), 500)
 }
 
 function isTimeInappropriateReachOut(message, period, recentContext, localHour) {
@@ -2119,14 +2091,14 @@ async function loadWeatherShadowRecentContext(userId) {
   ).toISOString()
   const { data, error } = await supabase
     .from("messages")
-    .select("id,role,content,created_at")
+    .select("id,role,content,created_at,crossWindowHistoryDerived:metadata->crossWindowHistoryDerived")
     .eq("user_id", userId)
     .in("role", ["user", "assistant"])
     .gte("created_at", cutoff)
     .order("created_at", { ascending: false })
     .limit(WEATHER_SHADOW_POLICY.maxRecentMessages)
   if (error) throw error
-  return [...(data || [])].reverse().map(message => ({
+  return (data || []).filter(isLocalConversationEvidence).reverse().map(message => ({
     id: message.id,
     role: message.role,
     content: trimText(normalizeAssistantOutput(message), 260),
@@ -2159,7 +2131,7 @@ async function judgeWeatherShadowRhythm({ payload, calendar, signal, recentMessa
 天气信号：${JSON.stringify(signal)}
 
 近期共同经历：
-${formatWeatherShadowRecentContext(recentMessages)}`,
+${formatWeatherShadowRecentContext(recentMessages.filter(message => classifyConversationEvidence(message) === "user_statement"))}`,
     },
   ], {
     requestPurpose: "weather_shadow_rhythm_judge",
@@ -2447,7 +2419,7 @@ async function getAutonomousTreeholeContext(user_id) {
   const [messagesResult, entriesResult] = await Promise.all([
     supabase
       .from("messages")
-      .select("id,role,content,created_at,imageDescription:metadata->imageDescription")
+      .select("id,role,content,created_at,imageDescription:metadata->imageDescription,crossWindowHistoryDerived:metadata->crossWindowHistoryDerived")
       .eq("user_id", user_id)
       .in("role", ["user", "assistant"])
       .order("created_at", { ascending: false })
@@ -2465,7 +2437,8 @@ async function getAutonomousTreeholeContext(user_id) {
 
   const latestEntryAt = entriesResult.data?.[0]?.created_at || null
   const newMessages = (messagesResult.data || []).filter(message =>
-    !latestEntryAt || new Date(message.created_at).getTime() > new Date(latestEntryAt).getTime()
+    isLocalConversationEvidence(message)
+    && (!latestEntryAt || new Date(message.created_at).getTime() > new Date(latestEntryAt).getTime())
   )
   const newUserMessageCount = newMessages.filter(message => message.role === "user").length
   const newUserChars = newMessages
@@ -2978,7 +2951,7 @@ async function reconcileInactivityLifecycle({
   // Recovery alone needs text and source identity; historical images stay in the DB.
   const { data: recoveryMessage, error: recoveryMessageError } = await supabase
     .from("messages")
-    .select("id,conversation_id,role,content,created_at,proactive:metadata->proactive,replyToUserMessageId:metadata->replyToUserMessageId")
+    .select("id,conversation_id,role,content,created_at,proactive:metadata->proactive,replyToUserMessageId:metadata->replyToUserMessageId,crossWindowHistoryDerived:metadata->crossWindowHistoryDerived")
     .eq("user_id", userId)
     .eq("id", latestMessage.id)
     .eq("conversation_id", latestMessage.conversation_id)
@@ -3073,7 +3046,7 @@ async function reconcileInactivityLifecycle({
         user_message: latestMessage.role === "user"
           ? trimText(latestMessage.content, 600)
           : "",
-        assistant_reply: latestMessage.role === "assistant"
+        assistant_reply: latestMessage.role === "assistant" && isLocalConversationEvidence(latestMessage)
           ? trimText(latestMessage.content, 500)
           : "",
         last_conversation_state: "open",
@@ -3267,6 +3240,11 @@ async function saveProactiveMessage({ user_id, conversation_id, content, task, m
       })
   }
 
+  await sendPersistedProactivePush({ user_id, conversation_id, content, messageId: message.id, type: task.type })
+  return message.id
+}
+
+async function sendPersistedProactivePush({ user_id, conversation_id, content, messageId, type }) {
   let pushDiagnostics = {
     attempted: false,
     delivered_to_expo: false,
@@ -3293,8 +3271,8 @@ async function saveProactiveMessage({ user_id, conversation_id, content, task, m
           previewEnabled: pushState.push_preview_enabled !== false,
           data: {
             conversationId: conversation_id,
-            messageId: String(message.id),
-            proactiveType: task.type,
+            messageId: String(messageId),
+            proactiveType: type,
           },
         }),
         { accessToken: process.env.EXPO_ACCESS_TOKEN || "" },
@@ -3311,7 +3289,7 @@ async function saveProactiveMessage({ user_id, conversation_id, content, task, m
 
   try {
     await mergeMessageMetadata(supabase, {
-      userId: user_id, conversationId: conversation_id, messageId: message.id, role: "assistant",
+      userId: user_id, conversationId: conversation_id, messageId, role: "assistant",
       patch: { pushNotification: { ...pushDiagnostics, evaluated_at: new Date().toISOString() } },
     })
   } catch (error) {
@@ -3319,12 +3297,10 @@ async function saveProactiveMessage({ user_id, conversation_id, content, task, m
   }
 
   console.log("PROACTIVE PUSH NOTIFICATION:", {
-    message_id: message.id,
-    proactive_type: task.type,
+    message_id: messageId,
+    proactive_type: type,
     ...pushDiagnostics,
   })
-
-  return message.id
 }
 
 async function executeMomentPrivateFollowUp({ activity, moment, reason }) {
@@ -3332,52 +3308,24 @@ async function executeMomentPrivateFollowUp({ activity, moment, reason }) {
     return activity.private_follow_up_message_id
   }
 
-  const { data: existingMessage, error: existingError } = await supabase
-    .from("messages")
-    .select("id")
-    .eq("user_id", activity.user_id)
-    .eq("role", "assistant")
-    .eq("metadata->>proactiveActivityId", String(activity.id))
-    .limit(1)
-    .maybeSingle()
+  const receipt = await commitMomentActivity(activity, "private_follow_up")
+  if (receipt.status === "stale") return null
+  if (receipt.id) return receipt.id
 
-  if (existingError) throw existingError
-
-  let messageId = existingMessage?.id || null
-
-  if (!messageId) {
-    const content = await generateMomentPrivateFollowUpMessage({
-      user_id: activity.user_id,
-      moment,
-      reason,
-    })
-    const conversationId = await getLastConversationId(activity.user_id)
-    messageId = await saveProactiveMessage({
+  const content = await generateMomentPrivateFollowUpMessage({ user_id: activity.user_id, moment, reason })
+  const conversationId = await getLastConversationId(activity.user_id)
+  const saved = await commitMomentActivity(activity, "private_follow_up", { content, conversationId })
+  if (saved.status === "stale") return null
+  if (saved.status === "applied") {
+    await sendPersistedProactivePush({
       user_id: activity.user_id,
       conversation_id: conversationId,
       content,
-      task: {
-        type: "moment_private_follow_up",
-        source_type: "moment",
-        source_id: moment.id,
-      },
-      metadata: {
-        proactiveActivityId: String(activity.id),
-      },
+      messageId: saved.id,
+      type: "moment_private_follow_up",
     })
   }
-
-  const { error: activityError } = await supabase
-    .from("moment_xiaoc_activity")
-    .update({
-      private_follow_up_message_id: String(messageId),
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", activity.id)
-
-  if (activityError) throw activityError
-
-  return String(messageId)
+  return saved.id
 }
 
 async function getMomentInteractionReadAt(user_id) {
@@ -4224,7 +4172,10 @@ async function executeProactiveTask(task) {
       }
     : await generateInactivityReachOutMessage({
         user_id: task.user_id,
-        task,
+        task: recentContext.messages.length || !task.payload?.assistant_reply ? task : {
+          ...task,
+          payload: { ...task.payload, assistant_reply: await loadProactiveFallbackReply(task) },
+        },
         recentContext,
         expressionOnly: contactReservation?.expressionOnly === true,
       }))
@@ -5358,7 +5309,7 @@ async function checkPendingMomentsForXiaoC() {
       type: "moment_xiaoc_activity",
       previousAttempts: getMarkedRetryCount(staleActivity.decision_reason),
     })
-    await supabase
+    const { error: recoveryError } = await supabase
       .from("moment_xiaoc_activity")
       .update({
         status: recovery.status,
@@ -5371,11 +5322,13 @@ async function checkPendingMomentsForXiaoC() {
       })
       .eq("id", staleActivity.id)
       .eq("status", "processing")
+      .eq("updated_at", staleActivity.updated_at)
+    if (recoveryError) throw recoveryError
   }
 
   const { data: pending, error } = await supabase
     .from("moment_xiaoc_activity")
-    .select("id,user_id,moment_id,status,next_check_at,seen_at,decision,decision_reason,liked_at,comment_id,private_follow_up_message_id")
+    .select("id,user_id,moment_id,status,next_check_at,seen_at,decision,decision_reason,liked_at,comment_id,private_follow_up_message_id,updated_at")
     .eq("status", "pending")
     .lte("next_check_at", now.toISOString())
     .order("next_check_at", { ascending: true })
@@ -5387,18 +5340,33 @@ async function checkPendingMomentsForXiaoC() {
   let completed = 0
   let failed = 0
 
-  for (const activity of pending) {
-    let resolvedDecision = activity.decision || null
-    let resolvedReason = stripRetryMarker(activity.decision_reason)
+  for (const pendingActivity of pending) {
     const { data: claimed, error: claimError } = await supabase
       .from("moment_xiaoc_activity")
       .update({ status: "processing", updated_at: new Date().toISOString() })
-      .eq("id", activity.id)
+      .eq("id", pendingActivity.id)
       .eq("status", "pending")
-      .select("id")
+      .eq("updated_at", pendingActivity.updated_at)
+      .lte("next_check_at", now.toISOString())
+      .select("updated_at")
       .maybeSingle()
 
-    if (claimError || !claimed) continue
+    if (claimError) throw claimError
+    if (!claimed) continue
+    const activity = { ...pendingActivity, claimedAt: claimed.updated_at }
+    let resolvedDecision = activity.decision || null
+    let resolvedReason = stripRetryMarker(activity.decision_reason)
+    let seenAt = activity.seen_at
+    const previousAttempts = getMarkedRetryCount(activity.decision_reason)
+
+    // updated_at stays fixed for the entire claim, including after partial success.
+    const updateClaim = values => supabase.from("moment_xiaoc_activity")
+      .update(values)
+      .eq("id", activity.id)
+      .eq("status", "processing")
+      .eq("updated_at", activity.claimedAt)
+      .select("id")
+      .maybeSingle()
 
     try {
       const { data: moment, error: momentError } = await supabase
@@ -5411,14 +5379,12 @@ async function checkPendingMomentsForXiaoC() {
       if (momentError) throw momentError
 
       if (!moment) {
-        await supabase
-          .from("moment_xiaoc_activity")
-          .update({
-            status: "skipped",
-            decision_reason: "动态已不存在",
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", activity.id)
+        const { error: skipError } = await updateClaim({
+          status: "skipped",
+          decision_reason: "动态已不存在",
+          updated_at: new Date().toISOString(),
+        })
+        if (skipError) throw skipError
         continue
       }
 
@@ -5429,18 +5395,14 @@ async function checkPendingMomentsForXiaoC() {
         })
         resolvedDecision = result.decision
         resolvedReason = result.reason
-        const { error: decisionError } = await supabase
-          .from("moment_xiaoc_activity")
-          .update({
-            seen_at: new Date().toISOString(),
-            decision: resolvedDecision,
-            decision_reason: resolvedReason,
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", activity.id)
-          .eq("status", "processing")
-
+        seenAt = new Date().toISOString()
+        const { data: decided, error: decisionError } = await updateClaim({
+          seen_at: seenAt,
+          decision: resolvedDecision,
+          decision_reason: previousAttempts ? withRetryMarker(resolvedReason, previousAttempts) : resolvedReason,
+        })
         if (decisionError) throw decisionError
+        if (!decided) continue
       }
 
       const action = await applyXiaoCMomentDecision({
@@ -5448,52 +5410,39 @@ async function checkPendingMomentsForXiaoC() {
         moment,
         decision: resolvedDecision,
       })
-      const privateFollowUpMessageId = resolvedDecision === "private_follow_up"
-        ? await executeMomentPrivateFollowUp({
-            activity,
-            moment,
-            reason: resolvedReason,
-          })
-        : activity.private_follow_up_message_id || null
+      if (!action) continue
+      if (resolvedDecision === "private_follow_up" && !await executeMomentPrivateFollowUp({
+        activity,
+        moment,
+        reason: resolvedReason,
+      })) continue
       const decisionReason = [resolvedReason, action.executionNote].filter(Boolean).join("；")
-      const { error: updateError } = await supabase
-        .from("moment_xiaoc_activity")
-        .update({
-          status: "completed",
-          seen_at: activity.seen_at || new Date().toISOString(),
-          decision: resolvedDecision,
-          liked_at: action.likedAt,
-          comment_id: action.commentId,
-          private_follow_up_message_id: privateFollowUpMessageId,
-          decision_reason: decisionReason,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", activity.id)
-        .eq("status", "processing")
-
+      const { data: finished, error: updateError } = await updateClaim({
+        status: "completed",
+        seen_at: seenAt || new Date().toISOString(),
+        decision_reason: decisionReason,
+        updated_at: new Date().toISOString(),
+      })
       if (updateError) throw updateError
-      completed += 1
+      if (finished) completed += 1
     } catch (activityError) {
       failed += 1
       console.error("moment xiaoc activity processing failed:", privateErrorFields(activityError))
       const failurePlan = planBackgroundFailure({
         type: "moment_xiaoc_activity",
-        previousAttempts: getMarkedRetryCount(activity.decision_reason),
+        previousAttempts,
       })
-      await supabase
-        .from("moment_xiaoc_activity")
-        .update({
-          status: failurePlan.status,
-          next_check_at: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
-          decision: resolvedDecision,
-          decision_reason: withRetryMarker(
-            resolvedDecision ? resolvedReason : "判断失败，等待有限重试",
-            failurePlan.attemptCount,
-          ),
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", activity.id)
-        .eq("status", "processing")
+      const { error: retryError } = await updateClaim({
+        status: failurePlan.status,
+        next_check_at: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+        decision: resolvedDecision,
+        decision_reason: withRetryMarker(
+          resolvedDecision ? resolvedReason : "判断失败，等待有限重试",
+          failurePlan.attemptCount,
+        ),
+        updated_at: new Date().toISOString(),
+      })
+      if (retryError) console.error("moment xiaoc activity retry save failed:", privateErrorFields(retryError))
     }
   }
 

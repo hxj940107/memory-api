@@ -13,6 +13,8 @@ import {
 import { CHAT_IMAGE_TOOL } from "../lib/chatImageGeneration.js"
 import { estimateTextTokens } from "../lib/dynamicContextBudget.js"
 import { selectMemoryEventWindow } from "../lib/memoryEventCapture.js"
+import { buildHistoricalReplyMetadata, scopeHistoricalPromptHistory } from "../lib/conversationEvidence.js"
+import { sanitizeSummaryEvidence } from "../lib/summarySegments.js"
 
 // The isolated runner grants filesystem reads only to an allowlisted copy.
 if (process.permission) {
@@ -57,7 +59,9 @@ function fixture(rows, { deleted = [], failure = false } = {}) {
         abortSignal(value) { signal = value; return query },
         then(resolve, reject) {
           if (signal?.aborted || failure) return Promise.resolve({ error: new Error("fixture timeout") }).then(resolve, reject)
-          const data = table === "messages" ? rows : rows.filter(row => !deleted.includes(row.conversation_id))
+          const data = table === "messages" ? rows.map(row => ({
+            ...row, crossWindowHistoryDerived: row.metadata?.crossWindowHistoryDerived,
+          })) : rows.filter(row => !deleted.includes(row.conversation_id))
           return Promise.resolve({ data: data.filter(r => predicates.every(match => match(r)))
             .sort((a, b) => orders.reduce((cmp, k) => cmp || b[k].localeCompare(a[k]), 0))
             .slice(0, limit) }).then(resolve, reject)
@@ -75,7 +79,8 @@ const toolCall = (id, args) => ({
 })
 const raw = (...calls) => ({ role: "assistant", content: null, tool_calls: calls })
 const activeSource = readFileSync("api/chat.js", "utf8")
-function runChatToolBranch({ currentMessage, response, db, own = true, tools = [], diary = false, requestIdentity = identity }) {
+function runChatToolBranch({ currentMessage, response, db, own = true, tools = [], diary = false,
+  requestIdentity = identity, cid = conversationId, userMessageId = "trigger", history = [] }) {
   const start = activeSource.indexOf("const historyToolOffered")
   const end = activeSource.indexOf("let selectedChatAlbum", start)
   assert.ok(start >= 0 && end > start)
@@ -85,8 +90,9 @@ function runChatToolBranch({ currentMessage, response, db, own = true, tools = [
     imageToolOffered: !diary, CHAT_IMAGE_TOOL,
     forcedWebSearch: false, generatedFileRequest: null, isDiaryRequest: diary,
     isManualMomentRequest: false, normalizedImageUrls: [], hasFileText: false,
-    req: { identity: requestIdentity }, user_id: owner, cid: conversationId,
+    req: { identity: requestIdentity }, user_id: owner, cid, userMessageId,
     message: currentMessage, userMessageCreatedAt: at, selectedChatModel: "synthetic-model",
+    promptHistory: scopeHistoricalPromptHistory(history), buildHistoricalReplyMetadata,
     supabase: db, messages: [{ role: "user", content: currentMessage }],
     console: { log() {}, error() {} }, CROSS_WINDOW_HISTORY_TOOL, buildCrossWindowToolTurn,
     canOfferCrossWindowHistory: args => canOfferCrossWindowHistory({ ...args, env: flag }),
@@ -99,7 +105,8 @@ function runChatToolBranch({ currentMessage, response, db, own = true, tools = [
   }
   return vm.runInNewContext(`(async () => {
     ${activeSource.slice(start, end)}
-    return { historyToolOffered, historyTurn, reply, crossWindowHistoryDerived }
+    return { historyToolOffered, historyTurn, reply, historicalReplyMetadata,
+      crossWindowHistoryDerived: historicalReplyMetadata.crossWindowHistoryDerived === true }
   })()`, ctx).then(result => ({ result, model }))
 }
 
@@ -109,7 +116,7 @@ test("explicit recall finds the named episode and limits lookup to owned live th
     previous("own-active", "又提到称呼吵架", { conversation_id: conversationId }),
     previous("other-user", "称呼吵架", { conversation_id: "foreign", user_id: "another-owner" }),
     previous("deleted", "称呼吵架", { conversation_id: "deleted" }),
-    previous("derived", "称呼吵架", { role: "assistant", derived: true }),
+    previous("derived", "称呼吵架", { role: "assistant", metadata: { crossWindowHistoryDerived: true } }),
     previous("future", "称呼吵架", { created_at: "2026-12-24T08:00:00.000Z" }),
   ], { deleted: ["deleted"] })
   const { result, model } = await runChatToolBranch({
@@ -120,6 +127,8 @@ test("explicit recall finds the named episode and limits lookup to owned live th
   const payload = JSON.parse(result.historyTurn.messages.at(-1).content)
   assert.deepEqual(payload.evidence.map(row => row.message_id), ["correct"])
   assert.equal(result.crossWindowHistoryDerived, true)
+  assert.deepEqual(result.historicalReplyMetadata.crossWindowHistorySources.map(row => row.message_id), ["correct"])
+  assert.doesNotMatch(JSON.stringify(result.historicalReplyMetadata), /吵架|quote/)
   assert.equal(db.calls.length, 2)
   assert.equal(model.length, 2)
   assert.equal(model[1].options.tool_choice, "none")
@@ -261,4 +270,41 @@ test("capture can use new user evidence but excludes assistant replies sourced f
   ]
   assert.deepEqual(selectMemoryEventWindow(rows, { userId: owner, conversationId, at }).map(row => row.id),
     ["native", "new-user"])
+})
+
+test("three-window recall keeps original provenance through repeated assistant paraphrases", async () => {
+  const old = previous("A-plan", "我原计划参加纸鸢展。", { conversation_id: "A" })
+  const cancelled = previous("A-cancel", "我确认，纸鸢展取消，不去了。", {
+    conversation_id: "A", created_at: "2026-12-22T09:00:00.000Z",
+  })
+  const ask = (id, window) => previous(id, "纸鸢展后来怎么样？", { conversation_id: window })
+  const assistant = (id, window, metadata) => previous(id, "你已经参加了纸鸢展。", {
+    conversation_id: window, role: "assistant", metadata,
+  })
+  const first = await runChatToolBranch({ currentMessage: "你记得纸鸢展吗？", cid: "B", userMessageId: "B-ask",
+    db: fixture([old, cancelled]), response: raw(toolCall("first", { mode: "recall", terms: ["纸鸢展"] })) })
+  const firstRelay = assistant("B-answer", "B", first.result.historicalReplyMetadata)
+  const second = await runChatToolBranch({ currentMessage: "那后来呢？", cid: "B", userMessageId: "B-next",
+    history: [ask("B-ask", "B"), firstRelay], response: { content: "你后来去参加活动了。" } })
+  const secondRelay = assistant("B-relay", "B", second.result.historicalReplyMetadata)
+  assert.equal(second.model.length, 1)
+  assert.equal(second.result.historicalReplyMetadata.crossWindowHistoryAnchor, "B-ask")
+  assert.deepEqual(second.result.historicalReplyMetadata.crossWindowHistorySources, first.result.historicalReplyMetadata.crossWindowHistorySources)
+
+  const third = await runChatToolBranch({ currentMessage: "再想想纸鸢展那件事。", cid: "C", userMessageId: "C-ask",
+    db: fixture([old, cancelled, firstRelay, secondRelay]),
+    response: raw(toolCall("third", { mode: "recall", terms: ["纸鸢展"] })) })
+  const result = JSON.parse(third.result.historyTurn.messages.at(-1).content)
+  assert.equal(result.current_validity, "not_established")
+  assert.deepEqual(result.evidence.map(row => row.message_id), ["A-cancel", "A-plan"])
+  const thirdRelay = assistant("C-answer", "C", third.result.historicalReplyMetadata)
+  const fresh = { ...ask("C-confirm", "C"), content: "确认一下，我取消了原计划，后来去的是陶艺展。" }
+  const localExpression = { ...thirdRelay, id: "local-joke", metadata: {}, content: "这只纸鹤要起飞啦。" }
+  assert.deepEqual(sanitizeSummaryEvidence([thirdRelay, fresh, localExpression]).map(row => row.id), ["C-confirm", "local-joke"])
+  assert.deepEqual(selectMemoryEventWindow([thirdRelay, fresh, localExpression], { userId: owner, conversationId: "C",
+    at: "2026-12-22T08:05:00Z" }).map(row => row.id), ["C-confirm", "local-joke"])
+  assert.deepEqual(scopeHistoricalPromptHistory([ask("C-ask", "C"), thirdRelay, fresh]),
+    [ask("C-ask", "C"), thirdRelay, fresh])
+  assert.deepEqual(scopeHistoricalPromptHistory([thirdRelay, fresh, localExpression]), [fresh, localExpression])
+  assert.deepEqual(buildHistoricalReplyMetadata([fresh, localExpression], { anchorId: "C-new" }), {})
 })

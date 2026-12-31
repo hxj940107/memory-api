@@ -23,7 +23,7 @@
 - EAS 已完成的 Private iOS production Build 17 和 19 都采用 runtime `f99ca8ce487660cc259f371e99212dd11a28ef43`。本次用 production environment 计算的 iOS fingerprint 与之完全一致。
 - iOS OTA 发布于 23:11:01（Asia/Shanghai），组 `994022ae-3ec9-4cfc-af8e-bd2296833faa`，更新 ID `01a2cca7-89f4-71d0-86b4-a082793280e8`。发布后独立核对到 active `production` 渠道、`production` 分支、iOS、production environment、目标 runtime 及提交 `7d21e1a`。只生成并上传 OTA bundle，未创建原生构建。
 - EAS 将整个 Git 工作树标为 dirty，仓库中保留了发布前已存在、未跟踪的 `private-system-review/`。发布前后均确认了 `mobile/XiaoC` 相对目标提交无修改。
-- 真机加载 OTA 待本人确认。关闭再打开 XiaoC，然后在已有的会话间切换一次，检查历史、附件预览和窗口归属。无需发送测试消息或人为诱发模型失败。
+- 项目所有者确认 iPhone 真机验收通过，历史加载与窗口切换正常。第一批发布验收关闭，沿用此次真机结果。
 - [iOS OTA](https://expo.dev/accounts/hxj9417/projects/XiaoC/updates/994022ae-3ec9-4cfc-af8e-bd2296833faa) · [iOS OTA 回退组](https://expo.dev/accounts/hxj9417/projects/XiaoC/updates/52a41598-9d71-4855-b055-86244fcdc8eb)
 
 ## 回退目标

@@ -142,6 +142,37 @@ test("window is bounded, chronological, raw, and isolates owner and conversation
   assert.equal(MEMORY_EVENT_WINDOW.messages, 24)
 })
 
+test("a relayed nickname never becomes memory, while a current user correction is captured", async () => {
+  const old = message(0, "以后请叫我旧昵称。", "user", { conversation_id: "archive-window" })
+  const relay = message(1, "她现在确认仍叫旧昵称。", "assistant", { metadata: { crossWindowHistoryDerived: true } })
+  const current = message(2, "我确认，从现在起请叫我橡果。", "user")
+  const client = fixtureClient([old, relay, current])
+  const answer = {
+    action: "save", save: true, event_start_message_id: current.id,
+    category: "relationship_preference", content: "她希望我以后叫她橡果。", sources: [source(current)],
+  }
+  const run = judge => runMemoryEventCapture({ client, env, userId: current.user_id,
+    conversationId: current.conversation_id, currentMessageId: current.id, judge })
+  const rejected = await run((text, options) => judgeMemory(text, { ...options,
+    fetchImpl: async () => response({ ...answer, content: relay.content, sources: [source(relay)] }),
+  }))
+  assert.equal(rejected.outcome, "skipped")
+  assert.equal(client.memories.size, 0)
+
+  let checks = 0
+  const saved = await run((text, options) => judgeMemory(text, { ...options,
+    fetchImpl: async (_url, request) => {
+      assert.doesNotMatch(request.body, /仍叫旧昵称|请叫我旧昵称/)
+      return response(++checks === 1 ? answer : { supported: true, reason_code: "SUPPORTED" })
+    },
+  }))
+  assert.equal(saved.outcome, "success")
+  assert.equal(checks, 2)
+  assert.equal(client.memories.size, 1)
+  const write = client.writes.find(entry => entry.name === "xiaoc_memory_capture_event_verified")
+  assert.deepEqual(write.input.p_sources, [source(current)])
+})
+
 test("window loss closes deferred event without unsupported memory", async () => {
   const client = fixtureClient([reveal])
   client.events.set(announcement.id, { user_id: "fictional-owner", conversation_id: "fictional-chat",

@@ -37,6 +37,24 @@ test("history-derived assistant claims remain out of summary and project evidenc
   assert.equal(result.conversation_checkpoints.B, confirmed.id)
 })
 
+test("assistant conjecture may remain a view or question but cannot update shared facts", () => {
+  const assistant = { id: "guess", role: "assistant", content: "我猜已订好展馆，可以开始布展。" }
+  const previous = emptySharedWorkingContext()
+  assert.equal(parseSharedContextUpdate(JSON.stringify({
+    progress: "已订好展馆", field_sources: { progress: [assistant.id] },
+  }), previous, [assistant], "C"), null)
+  const expression = parseSharedContextUpdate(JSON.stringify({
+    open_questions: ["是否订好展馆？"], xiaoc_views: ["可以开始考虑布展"],
+    field_sources: { open_questions: [assistant.id], xiaoc_views: [assistant.id] },
+  }), previous, [assistant], "C")
+  assert.deepEqual(expression.xiaoc_views, ["可以开始考虑布展"])
+  const confirmed = { id: "confirmed", role: "user", content: "我已重新确认，展馆已经预订。" }
+  const update = parseSharedContextUpdate(JSON.stringify({
+    progress: "已经预订展馆", field_sources: { progress: [assistant.id, confirmed.id] },
+  }), previous, [assistant, confirmed], "C")
+  assert.equal(update.progress, "已经预订展馆")
+})
+
 test("only equal statements are suppressed across memory layers", () => {
   for (const pair of [
     ["她以后希望被叫小企鹅", "她以后不希望被叫小企鹅"],

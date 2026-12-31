@@ -3,6 +3,7 @@ import test from "node:test"
 import vm from "node:vm"
 import { readFileSync } from "node:fs"
 import { queryFixture } from "./helpers/queryFixture.js"
+import { isLocalConversationEvidence } from "../lib/conversationEvidence.js"
 import { getInactivityReconciliationSource, planInactivityLifecycleRecovery, capInactivityOpportunityAtCeiling } from "../lib/inactivityReachOut.js"
 
 const now = new Date("2026-10-08T08:00:00Z")
@@ -26,6 +27,7 @@ function fixture({ mode = "normal", messages = [message], tasks = [], beforeRead
   const run = vm.runInNewContext(`${section}\nreconcileInactivityLifecycle`, {
     supabase: client, readInactivityBudget: async () => null, getInactivitySoftFallbackAt: () => null, getCurrentInactivityReachOutMode: async () => mode,
     getInactivityReconciliationSource, planInactivityLifecycleRecovery, capInactivityOpportunityAtCeiling,
+    isLocalConversationEvidence,
     getInactivityReachOutDelayMinutes: () => 150,
     isProactiveQuietHours: () => quiet,
     getNextProactiveMorning: () => "2026-10-09T00:00:00Z",
@@ -63,6 +65,15 @@ test("terminal history and quiet hours preserve decline history and original cei
   assert.equal(payload.reconciled_from_terminal_task_id, "old")
   assert.equal(payload.silence_anchor_at, message.created_at)
   assert.equal(f.writes[0].due_at, "2026-10-09T00:00:00Z")
+})
+
+test("a historical assistant relay is a real silence anchor without becoming fallback material", async () => {
+  const f = fixture({ messages: [{ ...message, metadata: { ...message.metadata, crossWindowHistoryDerived: true } }] })
+  assert.equal((await f.run()).recovered, true)
+  const { payload } = f.writes[0]
+  assert.equal(payload.silence_anchor_message_id, "m")
+  assert.equal(payload.silence_anchor_at, message.created_at)
+  assert.equal(payload.assistant_reply, "")
 })
 
 test("old metadata and proactive source identity retain their previous fallback behavior", async () => {

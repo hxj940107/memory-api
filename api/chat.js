@@ -125,6 +125,11 @@ import {
   canOfferCrossWindowHistory,
 } from "../lib/crossWindowHistory.js"
 import {
+  buildHistoricalReplyMetadata,
+  isLocalConversationEvidence,
+  scopeHistoricalPromptHistory,
+} from "../lib/conversationEvidence.js"
+import {
   LEGACY_CORE_MEMORY_BUCKET_IDS,
 } from "../lib/dynamicMemoryFilter.js"
 import {
@@ -794,11 +799,13 @@ async function enqueueInactivityReachOutTask({
   assistant_message_id,
   message,
   reply,
+  assistantEvidence,
 }) {
   if (!user_message_id || !conversation_id) return null
 
   const scheduledAt = new Date().toISOString()
-  const lastConversationState = getLastConversationState(message, reply)
+  const localReply = isLocalConversationEvidence(assistantEvidence) ? reply : ""
+  const lastConversationState = getLastConversationState(message, localReply)
   const reachOutMode = await getInactivityReachOutMode(user_id)
 
   await supabase
@@ -848,7 +855,7 @@ async function enqueueInactivityReachOutTask({
           user_message_id,
           assistant_message_id,
           user_message: trimText(message, 600),
-          assistant_reply: trimText(reply, 500),
+          assistant_reply: trimText(localReply, 500),
           last_conversation_state: lastConversationState,
           reach_out_mode: reachOutMode,
           attempt_index: 1,
@@ -1076,7 +1083,7 @@ async function getDiaryContextMessages(user_id, conversation_id, triggerAt) {
 
   const { data } = await supabase
     .from("messages")
-    .select("role, content, created_at")
+    .select("role, content, created_at, crossWindowHistoryDerived:metadata->crossWindowHistoryDerived")
     .eq("user_id", user_id)
     .eq("conversation_id", conversation_id)
     .gte("created_at", window.start)
@@ -1125,7 +1132,7 @@ async function getRetainedMomentMaterials(user_id, now = new Date()) {
 }
 
 function formatMessagesForDiaryContext(messages = []) {
-  return buildBalancedDiaryContext(messages, {
+  return buildBalancedDiaryContext(messages.filter(isLocalConversationEvidence), {
     maxChars: CONTEXT_BUDGET.diaryContextChars,
     timeZone: USER_TIMEZONE,
   })
@@ -1138,7 +1145,7 @@ function formatMessagesForMomentContext(
 ) {
   const materialsById = new Map(sourceMaterials.map(item => [item.messageId, item]))
   const formatted = messages
-    .filter(item => item?.content)
+    .filter(item => item?.content && isLocalConversationEvidence(item))
     .map(item => {
       const speaker = item.role === "assistant" ? "小C" : "她"
       const source = item.role === "user" ? materialsById.get(String(item.id)) : null
@@ -3205,7 +3212,10 @@ const recentSelection = buildDeterministicHistoryEpoch(
   }
 )
 const history = recentSelection.baselineMessages.filter(item => item.contextOrigin !== "application")
-const promptHistory = recentSelection.messages
+const isDiaryRequest = isDiaryWritingRequest(message)
+const promptHistory = isDiaryRequest
+  ? recentSelection.messages.filter(isLocalConversationEvidence)
+  : scopeHistoricalPromptHistory(recentSelection.messages)
 console.log("RECENT HISTORY BUDGET:", {
   tokenBudget: recentSelection.tokenBudget,
   estimatedTokens: recentSelection.estimatedTokens,
@@ -3235,7 +3245,6 @@ const recentMessageLedger = trimText(
   dynamicContextBudget.ledger
 )
 
-const isDiaryRequest = isDiaryWritingRequest(message)
 const isManualMomentRequest = isMomentWritingRequest(message)
 const diaryContextMessages = isDiaryRequest
   ? await getDiaryContextMessages(user_id, cid, diaryTriggerAt)
@@ -3689,7 +3698,7 @@ const historyTurn = historyToolOffered ? await buildCrossWindowToolTurn({
   currentMessage: message,
   at: userMessageCreatedAt || new Date(),
 }) : null
-let crossWindowHistoryDerived = false
+let historicalSources = []
 if (historyTurn) {
   console.log("CROSS WINDOW HISTORY", {
     status: historyTurn.status,
@@ -3705,13 +3714,18 @@ if (historyTurn) {
       model: selectedChatModel,
       usage: llm.usage || {},
     })
-    crossWindowHistoryDerived = historyTurn.evidenceCount > 0
+    historicalSources = historyTurn.sources
     reply = llm.reply && llm.reply !== "..." ? llm.reply : "我还没对上是哪一段，你能给我一点线索吗？"
   } catch {
     console.error("cross-window history response failed")
     reply = "我刚才没能把那段接起来。你愿意再给我一点线索吗？"
   }
 }
+const historicalReplyMetadata = buildHistoricalReplyMetadata(promptHistory, {
+  anchorId: userMessageId,
+  sources: historicalSources,
+})
+const assistantEvidence = { role: "assistant", metadata: historicalReplyMetadata }
 let selectedChatAlbum = null
 let sentAlbumAttachments = []
 const albumSeen = new Map()
@@ -3920,7 +3934,7 @@ console.log("======================================\n")
       p_content: reply,
       p_metadata: {
         ...(attachments.length ? { attachments } : {}),
-        ...(crossWindowHistoryDerived ? { crossWindowHistoryDerived: true } : {}),
+        ...historicalReplyMetadata,
         replyToUserMessageId: userMessageId,
         ...(normalizedClientMessageId
           ? { replyToClientMessageId: normalizedClientMessageId }
@@ -4073,7 +4087,7 @@ console.log("======================================\n")
           message,
           {
             previousContent: lastUserMessage?.content || "",
-            assistantContext: reply,
+            assistantContext: isLocalConversationEvidence(assistantEvidence) ? reply : "",
             allowedUserSources: allowedMemoryUserSources,
             referenceTime: userMessageCreatedAt || new Date().toISOString(),
           }
@@ -4206,7 +4220,7 @@ console.log("======================================\n")
         user_message_created_at: userMessageCreatedAt,
         assistant_message_id: assistantMessageId,
         message,
-        reply,
+        reply: isLocalConversationEvidence(assistantEvidence) ? reply : "",
         imageDescriptionPromise,
         isManualMomentRequest,
         isDiaryRequest,
@@ -4240,7 +4254,7 @@ console.log("======================================\n")
         user_message_created_at: userMessageCreatedAt,
         assistant_message_id: assistantMessageId,
         message,
-        reply: crossWindowHistoryDerived ? "" : reply,
+        reply: isLocalConversationEvidence(assistantEvidence) ? reply : "",
         previous_active_context: activeConversationContext,
         previous_proactive_candidates: proactiveAttentionCandidates,
         conversation_id: cid,
@@ -4254,7 +4268,7 @@ console.log("======================================\n")
         contextual_assistant_message: (() => {
           const lastHistoryMessage = history[history.length - 1]
           if (lastHistoryMessage?.role !== "assistant" || !lastHistoryMessage?.id
-            || lastHistoryMessage.metadata?.crossWindowHistoryDerived === true) return null
+            || !isLocalConversationEvidence(lastHistoryMessage)) return null
           return {
             id: lastHistoryMessage.id,
             role: "assistant",
@@ -4277,6 +4291,7 @@ console.log("======================================\n")
           assistant_message_id: assistantMessageId,
           message,
           reply,
+          assistantEvidence,
         })
 
         if (inactivityTask) {
