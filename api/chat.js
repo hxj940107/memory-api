@@ -120,6 +120,8 @@ import {
   getInactivityCeilingAt,
 } from "../lib/inactivityReachOut.js"
 import { MAIN_CHAT_FIXED_RULES } from "../lib/mainChatFixedRules.js"
+import { describeChatCache, observeModelRequest } from "../lib/modelUsage.js"
+import { buildSavedMainChatUsage } from "../lib/chatUsageSummary.js"
 import {
   CROSS_WINDOW_HISTORY_TOOL,
   buildCrossWindowToolTurn,
@@ -457,6 +459,7 @@ ${JSON.stringify(recentUserSourceLedger.map(item => ({
     ],
     AI_MODELS.memoryJudge,
     {
+      usagePurpose: "active_context_and_proactive_event_judge",
       max_tokens: 1800,
       temperature: 0,
       response_format: { type: "json_object" },
@@ -475,7 +478,6 @@ ${JSON.stringify(recentUserSourceLedger.map(item => ({
     model: AI_MODELS.memoryJudge,
     ...buildPromptCacheUsageLog(raw.usage),
   }
-  console.log("AI TASK USAGE:", parsed.diagnostics.usage)
   const groundedResults = parsed.proactiveEventProposals.map(proposal => (
     normalizeProactiveEventWindow(proposal, {
       serverNow: new Date().toISOString(),
@@ -2463,13 +2465,9 @@ ${isManualMomentRequest ? "她明确让小C发一条朋友圈。" : "自然低�
     await updateMomentAudit(auditId, { model_called: true })
 
     const result = await callLLM(momentMessages, AI_MODELS.memoryJudge, {
+      usagePurpose: "moment_candidate",
       max_tokens: 320,
       temperature: 0.35,
-    })
-    console.log("AI TASK USAGE:", {
-      request_purpose: "moment_candidate",
-      model: AI_MODELS.memoryJudge,
-      ...buildPromptCacheUsageLog(result.usage),
     })
     const candidate = parseMomentCandidate(result.reply)
     const requestedImageId = candidate.image
@@ -2886,11 +2884,18 @@ async function searchWeb(query, { automatic = false } = {}) {
 // Call LLM
 // --------------------
 async function callLLM(messages, model = AI_MODELS.chat, options = {}) {
-  const { chatImageContext, ...requestOptions } = options
+  const { chatImageContext, usagePurpose = "normal_chat", usageCache, usageAttemptKind, ...requestOptions } = options
   const requestMessages = insertChatImageRequestContext(messages, chatImageContext, requestOptions)
-  const res = await fetch(
-    AI_ENDPOINTS.openRouterChatCompletions,
-    {
+  const cache = usageCache && {
+    ...usageCache,
+    bp1_requested: requestMessages.some(item => Array.isArray(item.content)
+      && item.content.some(part => part.cache_control?.ttl === "1h")),
+    bp2_requested: requestMessages.some(item => Array.isArray(item.content)
+      && item.content.some(part => part.cache_control?.ttl === "5m")),
+  }
+  return observeModelRequest({ provider: "openrouter", model, purpose: usagePurpose,
+    attemptKind: usageAttemptKind, cache }, async observe => {
+    const res = await fetch(AI_ENDPOINTS.openRouterChatCompletions, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
@@ -2901,20 +2906,22 @@ async function callLLM(messages, model = AI_MODELS.chat, options = {}) {
         messages: requestMessages,
         ...requestOptions
       }))
+    })
+
+    observe(res)
+    if (!res.ok) throw providerHttpError(res.status)
+    const data = await res.json()
+    observe(res, data)
+    const choice = data?.choices?.[0]
+    if (!choice?.message) throw new Error("Chat provider returned no completion")
+
+    return {
+      reply: normalizeAssistantOutput(choice.message) || "...",
+      finishReason: choice.finish_reason || null,
+      usage: data?.usage || {},
+      raw: data
     }
-  )
-
-  if (!res.ok) throw providerHttpError(res.status)
-  const data = await res.json()
-  const choice = data?.choices?.[0]
-  if (!choice?.message) throw new Error("Chat provider returned no completion")
-
-  return {
-    reply: normalizeAssistantOutput(choice.message) || "...",
-    finishReason: choice.finish_reason || null,
-    usage: data?.usage || {},
-    raw: data
-  }
+  })
 }
 
 async function loadBoundSharedContext(userId, conversationId) {
@@ -2965,6 +2972,7 @@ async function maybeUpdateBoundSharedContext({
   const result = await callLLM([
     { role: "user", content: buildSharedContextUpdatePrompt(sharedContext, pending) },
   ], AI_MODELS.memoryJudge, {
+    usagePurpose: "shared_context_batch_update",
     max_tokens: 900,
     temperature: 0,
     response_format: { type: "json_object" },
@@ -2987,11 +2995,6 @@ async function maybeUpdateBoundSharedContext({
     })
     if (!committed) update.reason = "shared_context_advanced"
   }
-  console.log("AI TASK USAGE:", {
-    request_purpose: "shared_context_batch_update",
-    model: AI_MODELS.memoryJudge,
-    ...buildPromptCacheUsageLog(result.usage),
-  })
   await mergeMessageMetadata(supabase, {
     userId, conversationId, messageId: assistantMessageId, role: "assistant",
     patch: { sharedContext: getSharedContextDiagnostics(sharedContext, { injected: true, update }) },
@@ -3049,16 +3052,11 @@ export default async function handler(req, res) {
         coreMemorySnapshot: `【Identity｜人格层】\n\n${storedSnapshot.snapshot}`,
         fixedRules: fixedPromptRules,
       })
-      const keepalive = await callLLM(
+      await callLLM(
         [stableMessage, buildBp1CacheKeepaliveSuffix()],
         requestedChatModel,
-        { max_tokens: 1, temperature: 0, session_id: cid },
+        { max_tokens: 1, temperature: 0, session_id: cid, usagePurpose: "bp1_keepalive", usageCache: {} },
       )
-      console.log("BP1 CACHE KEEPALIVE:", {
-        conversation_id: cid,
-        model: requestedChatModel,
-        ...buildPromptCacheUsageLog(keepalive.usage),
-      })
       return res.status(200).json({ success: true })
     }
 
@@ -3308,6 +3306,7 @@ const attributionCorrectionContext = isAttributionCorrection(message)
 
 let summaryMemory = ""
 let summaryMemoryForRetrieval = ""
+let trustedSummaryUpdatedAt = null
 try {
   const { data } = await supabase
     .from("conversation_summary")
@@ -3317,6 +3316,7 @@ try {
   const summaryTrust = getSummaryTrust(data)
 
   if (summaryTrust.trusted) {
+    trustedSummaryUpdatedAt = data.updated_at
     const segments = normalizeSummarySegments(data?.summary_segments)
     if (segments.length) {
       const recentIds = promptHistory.map(item => item.id)
@@ -3645,16 +3645,9 @@ const imageDescriptionPromise = normalizedImageUrls.length > 0
         }
       ],
       AI_MODELS.imageDescription,
-      { max_tokens: 220 }
+      { max_tokens: 220, usagePurpose: "image_description" }
     )
-      .then(result => {
-        console.log("AI TASK USAGE:", {
-          request_purpose: "image_description",
-          model: AI_MODELS.imageDescription,
-          ...buildPromptCacheUsageLog(result.usage),
-        })
-        return String(result.reply || "").trim().slice(0, 180)
-      })
+      .then(result => String(result.reply || "").trim().slice(0, 180))
       .catch(err => {
         console.error("image description failed:", privateErrorFields(err))
         return ""
@@ -3662,10 +3655,20 @@ const imageDescriptionPromise = normalizedImageUrls.length > 0
   : Promise.resolve("")
 
 const generatedFileChatOptions = buildGeneratedFileChatOptions(generatedFileRequest, cid)
+const usageCache = describeChatCache({
+  priorReply: historyCandidates.findLast(item => item.role === "assistant" && item.metadata?.llmUsage?.model),
+  userMessageAt: userMessageCreatedAt,
+  model: selectedChatModel,
+  coreCreatedAt: coreMemorySnapshot.createdAt,
+  summaryUpdatedAt: trustedSummaryUpdatedAt,
+  epochPosition: recentSelection.epochPosition,
+  priorUserTurns: completedUserTurnsResult.error ? null : completedUserTurnsResult.count,
+})
 const mainChatOptions = buildMainChatImageToolOptions(
   cid,
   generatedFileChatOptions,
 )
+mainChatOptions.usageCache = usageCache
 if (!albumTopicRelevant) {
   mainChatOptions.tools = mainChatOptions.tools.filter(tool => tool.function.name !== "shared_album")
 }
@@ -3695,9 +3698,11 @@ if (historyToolOffered) mainChatOptions.tools = [CROSS_WINDOW_HISTORY_TOOL]
 const initialChatOptions = imageToolOffered
   ? { ...mainChatOptions, tools: [...mainChatOptions.tools, CHAT_IMAGE_TOOL] }
   : mainChatOptions
-let llm = await callChatModel(messages, selectedChatModel, initialChatOptions)
+const initialUsagePurpose = isDiaryRequest ? "diary_chat_generation"
+  : generatedFileRequest ? "chat_generated_file" : requestSourceMode === "real_album_source" ? "chat_real_album_initial" : "normal_chat"
+let llm = await callChatModel(messages, selectedChatModel, { ...initialChatOptions, usagePurpose: initialUsagePurpose })
 const mainChatLlmCalls = [{
-  request_purpose: "normal_chat",
+  request_purpose: initialUsagePurpose,
   model: selectedChatModel,
   usage: llm.usage || {},
 }]
@@ -3720,6 +3725,7 @@ if (historyTurn) {
   try {
     llm = await callChatModel([...messages, ...historyTurn.messages], selectedChatModel, {
       ...mainChatOptions, tool_choice: "none",
+      usagePurpose: "normal_chat_after_cross_window_history", usageAttemptKind: "continuation",
     })
     mainChatLlmCalls.push({
       request_purpose: "normal_chat_after_cross_window_history",
@@ -3772,6 +3778,7 @@ for (let step = 0; step < 3; step++) {
   albumMessages = [...albumMessages, rawMessage, ...results]
   if (visionPhotos.length) albumMessages.push(buildAlbumVisionMessage(visionPhotos))
   llm = await callChatModel(albumMessages, selectedChatModel, { ...mainChatOptions,
+    usagePurpose: "normal_chat_after_album_tool", usageAttemptKind: "continuation",
     tool_choice: step === 2 || selectedChatAlbum || visionPhotos.length ? "none" : "auto" })
   mainChatLlmCalls.push({ request_purpose: "normal_chat_after_album_tool", model: selectedChatModel, usage: llm.usage || {} })
   reply = llm.reply
@@ -3783,11 +3790,6 @@ const fallbackSearchQuery = !historyTurn && requestSourceMode !== "real_album_so
 
 if (fallbackSearchQuery) {
   mainChatLlmCalls[0].request_purpose = "normal_chat_pre_web_search"
-  console.log("AI TASK USAGE:", {
-    request_purpose: "normal_chat_pre_web_search",
-    model: selectedChatModel,
-    ...buildPromptCacheUsageLog(llm.usage),
-  })
   console.log("WEB SEARCH:", {
     source: "model_uncertainty",
     queryLength: fallbackSearchQuery.length,
@@ -3809,9 +3811,11 @@ ${fallbackWebSearch}
       messages[messages.length - 1]
     ]
 
-    llm = await callChatModel(searchedMessages, selectedChatModel, historyToolOffered
-      ? { ...mainChatOptions, tools: [], tool_choice: "none" }
-      : mainChatOptions)
+    llm = await callChatModel(searchedMessages, selectedChatModel, {
+      ...mainChatOptions,
+      ...(historyToolOffered ? { tools: [], tool_choice: "none" } : {}),
+      usagePurpose: "normal_chat_web_search", usageAttemptKind: "continuation",
+    })
     mainChatLlmCalls.push({
       request_purpose: "normal_chat_web_search",
       model: selectedChatModel,
@@ -3899,46 +3903,7 @@ ${fallbackWebSearch}
       }
     }
 
-console.log("\n========== Prompt Inspector ==========")
-
-console.log("MAIN CHAT USAGE:", {
-  model: selectedChatModel,
-  sessionId: cid,
-  ...buildPromptCacheUsageLog(llm.usage),
-  reasoningTokens: llm.usage?.completion_tokens_details?.reasoning_tokens ?? null,
-})
-
-console.log("======================================\n")
-
-    const mainChatRequestUsages = mainChatLlmCalls.map(call => ({
-      request_purpose: call.request_purpose,
-      model: call.model,
-      ...buildPromptCacheUsageLog(call.usage),
-      prompt_tokens: Number(call.usage?.prompt_tokens || 0),
-      completion_tokens: Number(call.usage?.completion_tokens || 0),
-      total_tokens: Number(call.usage?.total_tokens || 0),
-      cost: call.usage?.cost !== null &&
-        call.usage?.cost !== undefined &&
-        call.usage?.cost !== "" &&
-        Number.isFinite(Number(call.usage.cost))
-        ? Number(call.usage.cost)
-        : null,
-    }))
-    const knownMainChatCosts = mainChatRequestUsages
-      .map(item => item.cost)
-      .filter(cost => Number.isFinite(cost))
-    const mainChatUsage = {
-      request_purpose: "normal_chat",
-      model: selectedChatModel,
-      request_count: mainChatRequestUsages.length,
-      prompt_tokens: mainChatRequestUsages.reduce((total, item) => total + item.prompt_tokens, 0),
-      completion_tokens: mainChatRequestUsages.reduce((total, item) => total + item.completion_tokens, 0),
-      total_tokens: mainChatRequestUsages.reduce((total, item) => total + item.total_tokens, 0),
-      cost: knownMainChatCosts.length === mainChatRequestUsages.length
-        ? knownMainChatCosts.reduce((total, cost) => total + cost, 0)
-        : null,
-      requests: mainChatRequestUsages,
-    }
+    const mainChatUsage = buildSavedMainChatUsage(mainChatLlmCalls, selectedChatModel)
 
     // 6. save assistant
     const completion = await transitionChatTurn(supabase, turnKey, "complete", {
@@ -4143,13 +4108,8 @@ console.log("======================================\n")
                         const result = await callLLM(
                           [{ role: "user", content: prompt }],
                           AI_MODELS.memoryJudge,
-                          { max_tokens: 420, temperature: 0 }
+                          { max_tokens: 420, temperature: 0, usagePurpose: "stable_memory_consolidation" }
                         )
-                        console.log("AI TASK USAGE:", {
-                          request_purpose: "stable_memory_consolidation",
-                          model: AI_MODELS.memoryJudge,
-                          ...buildPromptCacheUsageLog(result.usage),
-                        })
                         return result
                       },
                     })

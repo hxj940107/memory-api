@@ -29,7 +29,7 @@ import {
   validateSummarySemantics,
 } from "../lib/summaryPolicy.js";
 import { selectTokenAwareRecentHistory } from "../lib/dynamicContextBudget.js";
-import { buildPromptCacheUsageLog } from "../lib/promptCaching.js";
+import { observeModelRequest } from "../lib/modelUsage.js";
 import {
   createSummarySegment,
   mergeCompressedSummarySegments,
@@ -50,53 +50,41 @@ const supabase = createClient(
 async function updateSummaryWithClaude(
   oldSummary,
   newMessages,
-  batchMessageCount,
-  validationMessages
+  validationMessages,
+  purpose = "summary_update"
 ) {
   const startedAt = Date.now()
   const requestMessages = buildSummaryMessages(oldSummary, newMessages)
-  const inputChars = requestMessages.reduce(
-    (total, item) => total + String(item.content || "").length,
-    0
-  )
 
   try {
-    const response = await fetch(AI_ENDPOINTS.openRouterChatCompletions, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(buildClaudeRequest({
-        model: AI_MODELS.summary,
-        messages: requestMessages,
-        max_tokens: SUMMARY_OUTPUT_MAX_TOKENS
-      }))
-    });
+    const summary = await observeModelRequest({ provider: "openrouter", model: AI_MODELS.summary, purpose }, async observe => {
+      const response = await fetch(AI_ENDPOINTS.openRouterChatCompletions, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(buildClaudeRequest({
+          model: AI_MODELS.summary,
+          messages: requestMessages,
+          max_tokens: SUMMARY_OUTPUT_MAX_TOKENS
+        }))
+      });
 
-    const data = await response.json();
-    const summary = normalizeAssistantOutput(data?.choices?.[0]?.message).trim()
+      observe(response)
+      const data = await response.json()
+      observe(response, data)
+      const text = normalizeAssistantOutput(data?.choices?.[0]?.message).trim()
 
-    console.log("AI TASK USAGE:", {
-      task: "update-summary",
-      requestPurpose: "summary",
-      model: AI_MODELS.summary,
-      inputMessages: requestMessages.length,
-      batchMessages: batchMessageCount,
-      inputChars,
-      maxTokens: SUMMARY_OUTPUT_MAX_TOKENS,
-      success: response.ok && Boolean(summary),
-      ...buildPromptCacheUsageLog(data?.usage),
-      durationMs: Date.now() - startedAt
+      if (!response.ok) {
+        throw providerHttpError(response.status);
+      }
+
+      if (!text) {
+        throw new Error("Claude Summary Missing")
+      }
+      return text
     })
-
-    if (!response.ok) {
-      throw providerHttpError(response.status);
-    }
-
-    if (!summary) {
-      throw new Error("Claude Summary Missing")
-    }
 
     const validation = validateSummarySemantics({
       summary,
@@ -115,14 +103,9 @@ async function updateSummaryWithClaude(
 
     return summary;
   } catch (error) {
-    console.error("AI TASK FAILED:", {
-      task: "update-summary",
+    console.error("SUMMARY UPDATE FAILED:", {
+      request_purpose: purpose,
       model: AI_MODELS.summary,
-      inputMessages: requestMessages.length,
-      batchMessages: batchMessageCount,
-      inputChars,
-      maxTokens: SUMMARY_OUTPUT_MAX_TOKENS,
-      success: false,
       durationMs: Date.now() - startedAt,
       ...privateErrorFields(error)
     })
@@ -135,7 +118,6 @@ async function summarizeBatch(oldSummary, batch) {
     return updateSummaryWithClaude(
       oldSummary,
       batch.formatted,
-      batch.messages.length,
       batch.messages
     )
   }
@@ -144,7 +126,7 @@ async function summarizeBatch(oldSummary, batch) {
   let summary = oldSummary
 
   for (const chunk of chunks) {
-    summary = await updateSummaryWithClaude(summary, chunk, 1, batch.messages)
+    summary = await updateSummaryWithClaude(summary, chunk, batch.messages)
   }
 
   return summary
@@ -351,8 +333,8 @@ export default async function handler(req, res) {
         const compressedContent = await updateSummaryWithClaude(
           oldest.map(item => item.content).join("\n\n"),
           "请把以上较早的摘要压缩为更粗粒度的历史事实记录；不要增加新事实，不要生成未来聊天指令、追问建议、关注优先级或主动回访安排。",
-          0,
-          []
+          [],
+          "summary_compression"
         )
         const compressed = mergeCompressedSummarySegments(oldest, compressedContent, {
           id: randomUUID(),

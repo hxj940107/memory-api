@@ -89,7 +89,7 @@ function runChatToolBranch({ currentMessage, response, db, own = true, tools = [
     ownedAuthoritative: own, mainChatOptions: { tools: [...tools], tool_choice: "auto" },
     imageToolOffered: !diary, CHAT_IMAGE_TOOL,
     forcedWebSearch: false, generatedFileRequest: null, isDiaryRequest: diary,
-    isManualMomentRequest: false, normalizedImageUrls: [], hasFileText: false,
+    isManualMomentRequest: false, normalizedImageUrls: [], hasFileText: false, requestSourceMode: "ordinary",
     req: { identity: requestIdentity }, user_id: owner, cid, userMessageId,
     message: currentMessage, userMessageCreatedAt: at, selectedChatModel: "synthetic-model",
     promptHistory: scopeHistoricalPromptHistory(history), buildHistoricalReplyMetadata,
@@ -132,6 +132,8 @@ test("explicit recall finds the named episode and limits lookup to owned live th
   assert.equal(db.calls.length, 2)
   assert.equal(model.length, 2)
   assert.equal(model[1].options.tool_choice, "none")
+  assert.equal(model[1].options.usagePurpose, "normal_chat_after_cross_window_history")
+  assert.equal(model[1].options.usageAttemptKind, "continuation")
 })
 
 test("a natural retry with no topic words can recover the prior baking background", async () => {

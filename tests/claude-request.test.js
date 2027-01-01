@@ -1,3 +1,4 @@
+import { observeModelRequest } from "../lib/modelUsage.js"
 import { insertChatImageRequestContext } from "../lib/chatImageGeneration.js"
 import test from "node:test"
 import assert from "node:assert/strict"
@@ -33,10 +34,13 @@ test("real chat transport sends compatible payload and preserves raw tool/reason
   let sent
   const raw = { choices: [{ message: { content: "synthetic reply", tool_calls: [{ id: "tool-1" }], reasoning_details: [{ type: "reasoning.encrypted", data: "synthetic" }] } }], usage: {} }
   const call = vm.runInNewContext(code + "\ncallLLM", {
-    AI_MODELS, AI_ENDPOINTS, buildClaudeRequest, insertChatImageRequestContext, process: { env: {} }, normalizeAssistantOutput: m => m.content,
+    AI_MODELS, AI_ENDPOINTS, buildClaudeRequest, insertChatImageRequestContext, observeModelRequest, process: { env: {} }, normalizeAssistantOutput: m => m.content,
     fetch: async (_url, options) => { sent = JSON.parse(options.body); return { ok: true, json: async () => raw } },
   })
-  const result = await call([{ role: "user", content: "synthetic" }], undefined, { temperature: 0, max_tokens: 800 })
+  const result = await call([{ role: "user", content: "synthetic" }], undefined, {
+    temperature: 0, max_tokens: 800, usagePurpose: "fixture", usageCache: {}, usageAttemptKind: "continuation",
+  })
+  for (const key of ["usagePurpose", "usageCache", "usageAttemptKind"]) assert.equal(Object.hasOwn(sent, key), false)
   assert.equal(sent.model, AI_MODELS.chat)
   assert.equal(sent.temperature, undefined)
   assert.equal(result.raw, raw)

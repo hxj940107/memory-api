@@ -2,6 +2,8 @@ import { privateErrorFields } from "../lib/privateDiagnostics.js"
 import { createClient } from "@supabase/supabase-js"
 import { requireRequestIdentity } from "../lib/requestIdentity.js"
 import { ACTIVITY_UPLOAD_ACTION, handleDeviceActivityUpload } from "../lib/deviceActivityUpload.js"
+import { summarizeSavedChatUsage } from "../lib/chatUsageSummary.js"
+import { knownUsageNumber } from "../lib/modelUsage.js"
 import {
   DEFAULT_INACTIVITY_REACH_OUT_MODE,
   INACTIVITY_REACH_OUT_MODES,
@@ -122,23 +124,6 @@ function normalizePreferencePatch(value) {
   )
 }
 
-function normalizeUsageRecord(message) {
-  const usage = message?.metadata?.llmUsage
-  if (!usage || typeof usage !== "object") return null
-  const hasCost = usage.cost !== null && usage.cost !== undefined && usage.cost !== ""
-  const cost = hasCost ? Number(usage.cost) : Number.NaN
-  return {
-    id: String(message.id),
-    createdAt: message.created_at,
-    model: String(usage.model || "unknown"),
-    promptTokens: Number(usage.prompt_tokens || usage.inputTokens || 0),
-    completionTokens: Number(usage.completion_tokens || usage.outputTokens || 0),
-    totalTokens: Number(usage.total_tokens || usage.totalTokens || 0),
-    costUsd: Number.isFinite(cost) ? cost : null,
-    costSource: Number.isFinite(cost) ? "actual" : "unknown",
-  }
-}
-
 async function signPreferenceImages(preferences) {
   const pathEntries = Object.entries(preferences || {})
     .filter(([key, value]) => key.endsWith("_path") && typeof value === "string" && value)
@@ -222,19 +207,15 @@ export default async function handler(req, res) {
 
         const credits = rawCredits?.data || rawCredits || {}
         const key = keyRes?.ok ? rawKey?.data || rawKey || {} : {}
-        const totalCredits = Number(
-          credits.total_credits ?? credits.totalCredits ?? 0
-        )
-        const totalUsage = Number(
-          credits.total_usage ?? credits.totalUsage ?? 0
-        )
-        const monthlyUsage = Number(key.usage_monthly)
+        const totalCredits = knownUsageNumber(credits.total_credits ?? credits.totalCredits)
+        const totalUsage = knownUsageNumber(credits.total_usage ?? credits.totalUsage)
+        const monthlyUsage = knownUsageNumber(key.usage_monthly)
 
         return res.status(200).json({
-          balance: Math.max(totalCredits - totalUsage, 0),
+          balance: totalCredits === null || totalUsage === null ? null : Math.max(totalCredits - totalUsage, 0),
           total_credits: totalCredits,
           total_usage: totalUsage,
-          usage_monthly: Number.isFinite(monthlyUsage) ? monthlyUsage : null
+          usage_monthly: monthlyUsage
         })
       } catch (error) {
         return res.status(200).json({
@@ -248,25 +229,18 @@ export default async function handler(req, res) {
 
     if (req.method === "GET" && req.query.action === "chat-usage-summary") {
       const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
-      const recentResult = await supabase
-        .from("messages")
-        .select("id,created_at,metadata")
-        .eq("user_id", user_id)
-        .eq("role", "assistant")
-        .gte("created_at", since)
-        .order("created_at", { ascending: false })
-        .limit(240)
+      const maxRecords = 240
+      const [recentResult, userMessages] = await Promise.all([
+        supabase.from("messages").select("id,created_at,usage:metadata->llmUsage")
+          .eq("user_id", user_id).eq("role", "assistant").not("metadata->llmUsage", "is", null)
+          .gte("created_at", since).order("created_at", { ascending: false }).limit(maxRecords + 1),
+        supabase.from("messages").select("id", { count: "exact", head: true })
+          .eq("user_id", user_id).eq("role", "user").gte("created_at", since),
+      ])
       if (recentResult.error) return res.status(500).json({ error: "user_state_request_failed" })
-      const records = (recentResult.data || []).map(normalizeUsageRecord).filter(Boolean)
-      const latest = records[0] || null
-      const knownCosts = records.filter(record => record.costUsd !== null)
-      return res.status(200).json({
-        last24hCost: knownCosts.length
-          ? knownCosts.reduce((total, record) => total + record.costUsd, 0)
-          : null,
-        latest,
-        requestCount: records.length,
-      })
+      return res.status(200).json(summarizeSavedChatUsage(recentResult.data || [], {
+        maxRecords, userMessageCount: userMessages.error ? null : userMessages.count,
+      }))
     }
 
     if (req.method === "GET" && req.query.action === "minimax-voice-usage") {

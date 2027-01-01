@@ -142,7 +142,7 @@ import {
   initialProactiveAttentionSendDiagnostics,
   validateFinalProactiveAttentionRecheck,
 } from "../lib/proactiveAttentionSend.js"
-import { buildPromptCacheUsageLog } from "../lib/promptCaching.js"
+import { observeModelRequest } from "../lib/modelUsage.js"
 import {
   buildContentUpdatePushMessage,
   buildProactivePushMessage,
@@ -783,34 +783,31 @@ function normalizeAlbumAsset(item, signedUrl) {
 async function callSmallLLM(messages, options = {}) {
   const {
     requestPurpose = "small_llm_unattributed",
+    usageAttemptKind,
     ...requestOptions
   } = options
-  const res = await fetch(AI_ENDPOINTS.openRouterChatCompletions, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(buildClaudeRequest({
-      model: AI_MODELS.memoryJudge,
-      messages,
-      max_tokens: 90,
-      temperature: 0.55,
-      ...requestOptions,
-    })),
+  return observeModelRequest({ provider: "openrouter", purpose: requestPurpose,
+    model: requestOptions.model || AI_MODELS.memoryJudge, attemptKind: usageAttemptKind }, async observe => {
+    const res = await fetch(AI_ENDPOINTS.openRouterChatCompletions, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(buildClaudeRequest({
+        model: AI_MODELS.memoryJudge,
+        messages,
+        max_tokens: 90,
+        temperature: 0.55,
+        ...requestOptions,
+      })),
+    })
+    observe(res)
+    const data = await res.json().catch(() => null)
+    observe(res, data, Boolean(data?.choices?.[0]?.message))
+    if (!res.ok) throw providerHttpError(res.status)
+    return normalizeAssistantOutput(data?.choices?.[0]?.message).trim()
   })
-
-  const data = await res.json().catch(() => null)
-
-  if (!res.ok) throw providerHttpError(res.status)
-
-  console.log("AI TASK USAGE:", {
-    request_purpose: requestPurpose,
-    model: requestOptions.model || AI_MODELS.memoryJudge,
-    ...buildPromptCacheUsageLog(data?.usage),
-  })
-
-  return normalizeAssistantOutput(data?.choices?.[0]?.message).trim()
 }
 
 const DIARY_TIMEZONE = "Asia/Shanghai"
@@ -1262,7 +1259,7 @@ function parseMomentDecision(raw) {
   }
 }
 
-async function judgeXiaoCMomentActivity({ user_id, moment }) {
+async function judgeXiaoCMomentActivity({ user_id, moment, retry = false }) {
   const [pinMemory, recentChat] = await Promise.all([
     fetchPinnedMemoryText(user_id).catch(() => ""),
     getRecentMomentChatContext(user_id).catch(() => ""),
@@ -1333,6 +1330,7 @@ ${trimText(recentChat, 1800) || "最近没有可用聊天上下文"}
   ]
   const decisionOptions = {
     requestPurpose: "moment_activity_decision",
+    usageAttemptKind: retry ? "retry" : "primary",
     max_tokens: 180,
     temperature: 0.35,
     response_format: { type: "json_object" },
@@ -1357,7 +1355,7 @@ ${trimText(recentChat, 1800) || "最近没有可用聊天上下文"}
         content: '只输出一个完整 JSON 对象，包含 decision 和 reason。decision 必须是前述允许值之一；reason 根据当前内容填写，最多 30 个中文字符，不要写分析过程。',
       },
     ],
-    decisionOptions
+    { ...decisionOptions, usageAttemptKind: "repair" }
   )
 
   return parseMomentDecision(retryRaw)
@@ -1396,39 +1394,6 @@ async function applyXiaoCMomentDecision({ activity, moment, decision }) {
   }
 
   return { executionNote: "" }
-}
-
-async function enqueueProactiveTask({
-  user_id,
-  type,
-  source_type,
-  source_id,
-  due_at,
-  reason,
-  payload = {},
-}) {
-  const { data, error } = await supabase
-    .from("xiaoc_proactive_tasks")
-    .upsert(
-      {
-        user_id,
-        type,
-        source_type,
-        source_id,
-        status: "pending",
-        due_at,
-        reason: trimText(reason, 300),
-        payload,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: "user_id,type,source_type,source_id" }
-    )
-    .select("id,due_at,status")
-    .single()
-
-  if (error) throw error
-
-  return data
 }
 
 function getNextAutonomousTreeholeDueAt(now = new Date()) {
@@ -1603,7 +1568,7 @@ ${formatProactiveContactHistory(contactHistory)}
 `,
       },
     ],
-    { requestPurpose: "plan_follow_up_generation", max_tokens: 80, temperature: 0.45 }
+    { requestPurpose: "plan_follow_up_generation", usageAttemptKind: task.payload?.background_retry_count > 0 ? "retry" : "primary", max_tokens: 80, temperature: 0.45 }
   )
   const message = cleanProactiveMessage(raw)
 
@@ -1872,7 +1837,7 @@ ${formatProactiveContactHistory(recentContext.contactHistory)}
 `,
       },
     ],
-    { requestPurpose: "inactivity_generation", max_tokens: 220, temperature: 0.55 }
+    { requestPurpose: "inactivity_generation", usageAttemptKind: task.payload?.background_retry_count > 0 ? "retry" : "primary", max_tokens: 220, temperature: 0.55 }
   )
   const decision = parseInactivityGeneration(raw, { expressionOnly })
   const approachDiagnostics = {
@@ -2572,7 +2537,7 @@ ${treeholeContext}
       },
     ],
     {
-      requestPurpose: "treehole_generation",
+      requestPurpose: source === "manual" ? "treehole_manual_generation" : "treehole_generation",
       model: AI_MODELS.chat,
       max_tokens: 700,
       temperature: 0.65,
@@ -5375,6 +5340,7 @@ async function checkPendingMomentsForXiaoC() {
         const result = await judgeXiaoCMomentActivity({
           user_id: activity.user_id,
           moment,
+          retry: previousAttempts > 0,
         })
         resolvedDecision = result.decision
         resolvedReason = result.reason

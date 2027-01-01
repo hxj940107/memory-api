@@ -85,6 +85,12 @@ const toNumber = (value: unknown) => {
   return Number.isFinite(numberValue) ? numberValue : 0;
 };
 
+const knownAmount = (value: unknown) => {
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
+  const amount = Number(value);
+  return Number.isFinite(amount) && amount >= 0 ? amount : null;
+};
+
 const sumKnownCosts = (records: TokenUsageRecord[]) => {
   const knownRecords = records.filter((record) => record.costUsd !== null);
 
@@ -149,12 +155,11 @@ export async function saveChatUsageFromResponse({
   const promptTokens = toNumber(usage.prompt_tokens);
   const completionTokens = toNumber(usage.completion_tokens);
   const totalTokens = toNumber(usage.total_tokens) || promptTokens + completionTokens;
-  const rawCost =
+  const actualCost = knownAmount(
     usage.cost ??
     usage.total_cost ??
-    usage.totalCost ??
-    usage.estimated_cost;
-  const costNumber = Number(rawCost);
+    usage.totalCost,
+  );
   const price = model === "anthropic/claude-haiku-5.5" && promptTokens >= 100_000
     ? { input: 0.5, output: 2.5, cacheRead: 0.05, cacheWrite1h: 1 }
     : model ? MODEL_PRICING_PER_MILLION[model] : null;
@@ -167,16 +172,16 @@ export async function saveChatUsageFromResponse({
     0,
     promptTokens - cacheReadTokens - cacheWriteTokens,
   );
-  const estimatedCostUsd = price
+  const localEstimate = price && (promptTokens > 0 || completionTokens > 0)
     ? (uncachedInputTokens * price.input +
         cacheReadTokens * price.cacheRead +
         cacheWriteTokens * price.cacheWrite1h +
         completionTokens * price.output) /
       1_000_000
     : null;
-  const hasActualCost = Number.isFinite(costNumber);
-  const costUsd = hasActualCost ? costNumber : estimatedCostUsd;
-  const costSource = hasActualCost
+  const estimatedCostUsd = knownAmount(usage.estimated_cost) ?? localEstimate;
+  const costUsd = actualCost ?? estimatedCostUsd;
+  const costSource = actualCost !== null
     ? "actual"
     : estimatedCostUsd !== null
       ? "estimated"

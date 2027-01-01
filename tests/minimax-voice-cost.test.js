@@ -70,9 +70,17 @@ test("MiniMax voice usage only counts persisted provider-reported billing", () =
 
   assert.deepEqual(summary, {
     request_count: 2,
+    generated_count: 3,
+    unknown_estimate_count: 1,
     usage_characters: 126,
     estimated_cost_cny: 0.0441,
   })
+})
+
+test("empty or unreported persisted voice estimates remain unknown", () => {
+  assert.equal(summarizeMiniMaxVoiceUsage([], "2026-09-01").estimated_cost_cny, null)
+  const row = { metadata: { voice: { provider: "minimax", created_at: "2026-09-02", usage_characters: null, estimated_cost_cny: null } } }
+  assert.equal(summarizeMiniMaxVoiceUsage([row], "2026-09-01").unknown_estimate_count, 1)
 })
 
 test("MiniMax monthly cost follows the Shanghai calendar month", () => {

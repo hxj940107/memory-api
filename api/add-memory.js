@@ -17,7 +17,7 @@ export default async function handler(req, res) {
 
   const { user_id, content } = req.body
 
-  const result = await judgeMemory(content)
+  const result = await judgeMemory(content, { usagePurpose: "legacy_add_memory_judge" })
 
   if (!result.save) {
     return res.json({

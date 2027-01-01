@@ -101,3 +101,35 @@ test("credits remain available when current-key usage is unavailable", async () 
     globalThis.fetch = originalFetch
   }
 })
+
+test("24h chat summary reads a usage projection and counts user rows separately", async t => {
+  const requests = []
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const target = new URL(String(url))
+    assert.equal(target.pathname, "/rest/v1/messages")
+    assert.equal(target.searchParams.get("user_id"), "eq.user")
+    requests.push(target.searchParams.get("role"))
+    if (options.method === "HEAD") {
+      assert.equal(target.searchParams.get("select"), "id")
+      return new Response(null, { headers: { "content-range": "0-6/7" } })
+    }
+    assert.equal(target.searchParams.get("select"), "id,created_at,usage:metadata->llmUsage")
+    assert.equal(target.searchParams.get("limit"), "241")
+    return new Response(JSON.stringify([{
+      id: "synthetic-assistant",
+      usage: { model: "fixture", cost: null, requests: [{ cost: 0.03 }, { cost: null }] },
+    }]), { status: 200 })
+  })
+  const response = createResponse()
+  await userStateHandler({
+    method: "GET",
+    headers: { authorization: `Bearer ${process.env.CRON_SECRET}` },
+    query: { user_id: "user", action: "chat-usage-summary" },
+  }, response)
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(requests.sort(), ["eq.assistant", "eq.user"])
+  assert.equal(response.body.userMessageCount, 7)
+  assert.equal(response.body.requestCount, 2)
+  assert.equal(response.body.last24hCost, 0.03)
+  assert.equal(response.body.usage.metrics.cost.unknown, 1)
+})

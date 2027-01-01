@@ -49,3 +49,16 @@ test("new-model local fallback handles cache prices, long-input Haiku and actual
     assert.ok((await c.getUsageRecords()).some(r => r.costSource === "actual" && r.costUsd === 0.123))
   }
 })
+
+test("local cost fallback separates a reported zero, an estimate, and missing billing", async () => {
+  const { exports: c } = load("mobile/XiaoC/src/lib/costState.ts")
+  await c.saveChatUsageFromResponse({ model: AI_MODELS.chat, usage: { cost: null, estimated_cost: null } })
+  assert.equal((await c.getUsageRecords()).length, 0)
+  await c.saveChatUsageFromResponse({ usage: { prompt_tokens: 10, cost: null } })
+  await c.saveChatUsageFromResponse({ usage: { estimated_cost: 0.02 } })
+  await c.saveChatUsageFromResponse({ usage: { cost: 0 } })
+  const records = await c.getUsageRecords()
+  assert.deepEqual(Array.from(records, item => [item.costSource, item.costUsd]).sort(), [
+    ["actual", 0], ["estimated", 0.02], ["unknown", null],
+  ])
+})

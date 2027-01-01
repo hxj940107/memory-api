@@ -1,3 +1,4 @@
+import { observeModelRequest } from "../lib/modelUsage.js"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import test from "node:test"
@@ -28,7 +29,7 @@ test("chat HTTP error preserves the status and never reads the provider's error 
   const source = readFileSync("api/chat.js", "utf8")
   const call = vm.runInNewContext(`${source.slice(source.indexOf("async function callLLM("),
     source.indexOf("async function loadBoundSharedContext("))}\ncallLLM`, {
-    AI_ENDPOINTS, AI_MODELS, buildClaudeRequest, providerHttpError, insertChatImageRequestContext,
+    AI_ENDPOINTS, AI_MODELS, buildClaudeRequest, providerHttpError, insertChatImageRequestContext, observeModelRequest,
     process: { env: {} },
     fetch: async () => ({ ok: false, status: 429, json: () => assert.fail(privateMarker) }),
   })

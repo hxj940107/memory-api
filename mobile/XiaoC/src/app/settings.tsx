@@ -69,7 +69,7 @@ type CreditsResponse = {
 type MiniMaxVoiceUsagePeriod = {
   request_count: number;
   usage_characters: number;
-  estimated_cost_cny: number;
+  estimated_cost_cny: number | null;
 };
 
 type MiniMaxVoiceUsageResponse = {
@@ -294,8 +294,8 @@ export default function SettingsScreen() {
         }).catch((error) => ({
           currency: "CNY" as const,
           source: "provider_usage_estimate" as const,
-          last24h: { request_count: 0, usage_characters: 0, estimated_cost_cny: 0 },
-          month: { request_count: 0, usage_characters: 0, estimated_cost_cny: 0 },
+          last24h: { request_count: 0, usage_characters: 0, estimated_cost_cny: null },
+          month: { request_count: 0, usage_characters: 0, estimated_cost_cny: null },
           error: error.message,
         })),
         getAccountSettings(),

@@ -20,7 +20,7 @@ export default async function handler(req, res) {
       })
     }
 
-    const result = await judgeMemory(message)
+    const result = await judgeMemory(message, { usagePurpose: "legacy_memory_decide" })
 
     return res.status(200).json({
       save: result.save,

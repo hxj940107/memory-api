@@ -29,9 +29,9 @@ test("main chat usage is persisted with the assistant message and queried cross-
   )
 
   assert.match(chat, /llmUsage: mainChatUsage/)
-  assert.match(chat, /request_purpose: "normal_chat"/)
+  assert.match(chat, /buildSavedMainChatUsage\(mainChatLlmCalls, selectedChatModel\)/)
   assert.match(userState, /action === "chat-usage-summary"/)
-  assert.match(userState, /metadata\?\.llmUsage/)
+  assert.match(userState, /usage:metadata->llmUsage/)
   assert.match(costState, /action: "chat-usage-summary"/)
 })
 

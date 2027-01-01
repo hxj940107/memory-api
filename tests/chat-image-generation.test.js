@@ -1,3 +1,4 @@
+import { observeModelRequest } from "../lib/modelUsage.js"
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import test from "node:test"
@@ -313,7 +314,7 @@ test("the next Claude request carries committed image facts even when tool use a
   const end = chat.indexOf("\n}", start) + 2
   let body
   const callLLM = vm.runInNewContext(`(${chat.slice(start, end)})`, {
-    AI_ENDPOINTS, AI_MODELS, buildClaudeRequest, insertChatImageRequestContext, process: { env: {} },
+    AI_ENDPOINTS, AI_MODELS, buildClaudeRequest, insertChatImageRequestContext, observeModelRequest, process: { env: {} },
     normalizeAssistantOutput: message => message?.content,
     fetch: async (_url, request) => {
       body = JSON.parse(request.body)

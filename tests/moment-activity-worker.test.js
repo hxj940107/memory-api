@@ -10,7 +10,7 @@ import {
 const source = readFileSync(new URL("../api/memory.js", import.meta.url), "utf8")
 const section = (start, end) => source.slice(source.indexOf(`async function ${start}(`), source.indexOf(`async function ${end}(`))
 const worker = [
-  section("commitMomentActivity", "enqueueProactiveTask"),
+  section("commitMomentActivity", "ensureAutonomousTreeholeTask"),
   section("saveProactiveMessage", "sendPersistedProactivePush"),
   section("executeMomentPrivateFollowUp", "getMomentInteractionReadAt"),
   section("checkPendingMomentsForXiaoC", "flushSharedContextForConversation"),

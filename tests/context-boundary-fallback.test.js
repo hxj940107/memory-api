@@ -159,7 +159,11 @@ test("an ambiguous correction keeps trusted folded history in the actual chat as
 
 test("protect approved Persona, Memory and prompt assembly at the deployed baseline", () => {
   for (const file of ["lib/promptCaching.js", "lib/aiConfig.js", "lib/memoryContextGateway.js", "lib/xiaocMemoryOwnedRetrievalAdapter.js", "prompt/system.md", "prompt/relationship.md"]) {
-    assert.equal(readFileSync(file, "utf8"), execFileSync("git", ["show", `b100ff2:${file}`], { encoding: "utf8" }))
+    const deployed = execFileSync("git", ["show", `b100ff2:${file}`], { encoding: "utf8" })
+    const expected = file === "lib/xiaocMemoryOwnedRetrievalAdapter.js"
+      ? deployed.replace("embed([queryPlan.retrieval_query])", 'embed([queryPlan.retrieval_query], { purpose: "memory_embedding_query" })')
+      : deployed
+    assert.equal(readFileSync(file, "utf8"), expected)
   }
   const source = readFileSync("api/chat.js", "utf8")
   const baseline = execFileSync("git", ["show", "b100ff2:api/chat.js"], { encoding: "utf8" })
