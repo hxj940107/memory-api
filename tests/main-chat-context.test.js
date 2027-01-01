@@ -2,10 +2,29 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import {
   buildOptionalContextSection,
+  buildProjectModelContext,
   buildHistoricalSummaryView,
   buildRecentMessageLedger,
   joinContextBlocks,
 } from "../lib/mainChatContext.js"
+import { AI_MODELS } from "../lib/aiConfig.js"
+import { MAIN_CHAT_FIXED_RULES } from "../lib/mainChatFixedRules.js"
+
+{
+  const model = "fixture/chat-v2"
+  for (const message of ["今天冷吗？", "XiaoC 的模型是我选的", "我的论文摘要模型用哪个比较好？", "论文摘要用的哪个模型？", "哪款英文字体适合做模型图？"]) {
+    assert.equal(buildProjectModelContext(message, model), "")
+  }
+  assert.match(buildProjectModelContext("你这轮用的哪个模型？", model), /主聊天本轮使用：fixture\/chat-v2/)
+  const judge = buildProjectModelContext("记忆判断用的哪个模型", model)
+  assert.ok(judge.includes(AI_MODELS.memoryJudge))
+  assert.doesNotMatch(judge, /滚动摘要使用|主聊天本轮使用/)
+  const summary = buildProjectModelContext("XiaoC 的滚动摘要用哪个模型？", model)
+  assert.ok(summary.includes(AI_MODELS.summary))
+  assert.doesNotMatch(summary, /记忆判断使用|主聊天本轮使用/)
+  assert.doesNotMatch(MAIN_CHAT_FIXED_RULES, /Haiku 4\.5|正在关注 token 成本/)
+  assert.match(MAIN_CHAT_FIXED_RULES, /Wife Observation Diary[\s\S]*深夜树洞/)
+}
 
 const recent = [
   {

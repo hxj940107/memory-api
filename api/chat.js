@@ -96,6 +96,7 @@ import {
 } from "../lib/activeConversationContext.js"
 import {
   buildOptionalContextSection,
+  buildProjectModelContext,
   buildRecentMessageLedger,
   joinContextBlocks,
 } from "../lib/mainChatContext.js"
@@ -145,7 +146,7 @@ import { runMemoryEventCapture } from "../lib/memoryEventCapture.js"
 import { resolveMomentImageIdentity } from "../lib/momentImageIdentity.js"
 import { MOMENT_NARRATION_CONTRACT } from "../lib/momentNarration.js"
 import { authorizeChatImage } from "../lib/chatImageAuthorization.js"
-import { ALBUM_CONVERSATION_GUIDANCE, sharedAlbumQuery, readSharedAlbum, executeSharedAlbumTool, isRealAlbumRequest, mayPublishAlbum, albumReplyState } from "../lib/sharedAlbumChat.js"
+import { buildSharedAlbumPrompt, sharedAlbumQuery, readSharedAlbum, executeSharedAlbumTool, isRealAlbumRequest, mayPublishAlbum, albumReplyState } from "../lib/sharedAlbumChat.js"
 import {
   allocateDynamicContextBudget,
   buildDeterministicHistoryEpoch,
@@ -1590,7 +1591,11 @@ async function readChatMemoryState({ conversationId, userId }) {
   if (error) throw error
   const coreMemorySnapshot = readSyncedOwnedCoreSnapshot(data?.core)
   if (!coreMemorySnapshot) throw new Error("Owned Core snapshot sync returned no state")
-  return { coreMemorySnapshot, addressPreferences: data.address }
+  return {
+    coreMemorySnapshot,
+    addressPreferences: data.address,
+    supersededSummaryFacts: Array.isArray(data.superseded_summary_facts) ? data.superseded_summary_facts : [],
+  }
 }
 
 async function initializeCoreMemorySnapshot(candidate) {
@@ -3232,9 +3237,13 @@ console.log("RECENT HISTORY BUDGET:", {
 })
 const activeConversationContextPrompt = trimText(
   formatActiveConversationContext(activeConversationContext, {
-    recentMessageIds: history.map(item => item.id),
+    recentMessages: promptHistory,
   }),
   dynamicContextBudget.active
+)
+const sharedContextForRetrieval = trimText(
+  formatSharedContextForPrompt(sharedContext, dynamicContextBudget.shared, { deduplicateFacts: false }),
+  dynamicContextBudget.shared
 )
 const sharedContextPrompt = trimText(
   formatSharedContextForPrompt(sharedContext, dynamicContextBudget.shared),
@@ -3279,7 +3288,7 @@ if (shouldUpdateSummaryAfterReply) {
 
 // 3. memory (NEW SMART)
 
-const { coreMemorySnapshot, addressPreferences } = currentMemoryEnabled
+const { coreMemorySnapshot, addressPreferences, supersededSummaryFacts = [] } = currentMemoryEnabled
   ? await readChatMemoryState({ conversationId: cid, userId: user_id })
   : { coreMemorySnapshot: await ensureCoreMemorySnapshot({
       conversationId: cid,
@@ -3293,14 +3302,12 @@ const { coreMemorySnapshot, addressPreferences } = currentMemoryEnabled
 
 
 const attributionCorrectionContext = isAttributionCorrection(message)
-  ? `【Attribution Correction｜说话人纠正】
-用户正在纠正小C的说话人归因。当前这条纠正必须优先于旧 summary 和旧记忆。
-如果用户说“不是我写/不是我说，是你写/你说”，要立刻承认具体主语关系，并按用户纠正后的事实继续。
-不要因为用户纠正你就泛泛道歉；简短承认，然后自然接住。
-`
+  ? `【Correction｜本轮纠正优先】
+她本轮明确纠正的那一项以她的原话为准。说话人有误时，按她澄清的主语接话。其余历史照常作为背景。`
   : "";
 
-let summaryMemory = "";
+let summaryMemory = ""
+let summaryMemoryForRetrieval = ""
 try {
   const { data } = await supabase
     .from("conversation_summary")
@@ -3312,12 +3319,14 @@ try {
   if (summaryTrust.trusted) {
     const segments = normalizeSummarySegments(data?.summary_segments)
     if (segments.length) {
-      const selectedSummary = selectSummarySegmentsForPrompt(
-        segments,
-        promptHistory.map(item => item.id),
-        CONTEXT_BUDGET.historyFoldSummaryChars
-      ).content
-      summaryMemory = selectedSummary
+      const recentIds = promptHistory.map(item => item.id)
+      const maxChars = CONTEXT_BUDGET.historyFoldSummaryChars
+      summaryMemoryForRetrieval = selectSummarySegmentsForPrompt(segments, recentIds, maxChars, {
+        preserveSourceBoundaries: false,
+      }).content
+      summaryMemory = selectSummarySegmentsForPrompt(segments, recentIds, maxChars, {
+        supersededFacts: supersededSummaryFacts,
+      }).content
     } else {
       const rawSummary = normalizeAssistantOutput({
         role: "assistant",
@@ -3327,6 +3336,7 @@ try {
         rawSummary,
         CONTEXT_BUDGET.historyFoldSummaryChars
       );
+      summaryMemoryForRetrieval = summaryMemory
     }
   } else if (data?.summary) {
     console.warn("SUMMARY INJECTION SKIPPED:", {
@@ -3336,7 +3346,9 @@ try {
     })
   }
 
-  if (attributionCorrectionContext) summaryMemory = "";
+  // Keep the existing retrieval inputs on correction turns. The folded history
+  // sent to the main model retains unrelated continuity.
+  if (attributionCorrectionContext) summaryMemoryForRetrieval = ""
 } catch (err) {
   console.error("summary load failed:", privateErrorFields(err));
 }
@@ -3359,8 +3371,8 @@ try {
         recentTexts: history.map(item => item.content),
         activeTexts: activeConversationContext.items
           .map(item => `${item.topic} ${item.context}`)
-          .concat(sharedContextPrompt ? [sharedContextPrompt] : []),
-        summaryTexts: summaryMemory ? [summaryMemory] : [],
+          .concat(sharedContextForRetrieval ? [sharedContextForRetrieval] : []),
+        summaryTexts: summaryMemoryForRetrieval ? [summaryMemoryForRetrieval] : [],
         coreTexts: [coreMemorySnapshot.snapshot],
         memoryBudget: memoryContextBudget,
         ...dynamicMemoryExclusions,
@@ -3377,8 +3389,8 @@ try {
         recentTexts: history.map(item => item.content),
         activeTexts: activeConversationContext.items
           .map(item => `${item.topic} ${item.context}`)
-          .concat(sharedContextPrompt ? [sharedContextPrompt] : []),
-        summaryTexts: summaryMemory ? [summaryMemory] : [],
+          .concat(sharedContextForRetrieval ? [sharedContextForRetrieval] : []),
+        summaryTexts: summaryMemoryForRetrieval ? [summaryMemoryForRetrieval] : [],
         currentMessage: message,
         currentConversationId: cid,
       },
@@ -3415,8 +3427,8 @@ try {
       recentTexts: history.map(item => item.content),
       activeTexts: activeConversationContext.items
         .map(item => `${item.topic} ${item.context}`)
-        .concat(sharedContextPrompt ? [sharedContextPrompt] : []),
-      summaryTexts: summaryMemory ? [summaryMemory] : [],
+        .concat(sharedContextForRetrieval ? [sharedContextForRetrieval] : []),
+      summaryTexts: summaryMemoryForRetrieval ? [summaryMemoryForRetrieval] : [],
       currentMessage: message,
       currentConversationId: cid,
     },
@@ -3432,8 +3444,8 @@ const stableMemorySelection = selectStableMemoryContext({
     recentTexts: history.map(item => item.content),
     activeTexts: activeConversationContext.items
       .map(item => `${item.topic} ${item.context}`)
-      .concat(sharedContextPrompt ? [sharedContextPrompt] : []),
-    summaryTexts: summaryMemory ? [summaryMemory] : [],
+      .concat(sharedContextForRetrieval ? [sharedContextForRetrieval] : []),
+    summaryTexts: summaryMemoryForRetrieval ? [summaryMemoryForRetrieval] : [],
     currentMessage: message,
     currentConversationId: cid,
   },
@@ -3505,6 +3517,7 @@ console.log("CHAT MODEL:", selectedChatModel)
 const recentDeviceActivity = await deviceActivityRead
 const environmentContext = buildEnvironmentContext()
 const imageUnderstandingContext = buildImageUnderstandingContext(normalizedImageKinds)
+const albumTopicRelevant = isAlbumTopicRelevant(message, history)
 
 const systemDynamicRules = joinContextBlocks([
   imageUnderstandingContext,
@@ -3549,6 +3562,8 @@ ${diaryContext}`
   webSearch
     ? buildOptionalContextSection("Web Search｜联网搜索结果", webSearch)
     : "",
+  buildSharedAlbumPrompt({ relevant: albumTopicRelevant, realAlbumRequest: requestSourceMode === "real_album_source" }),
+  buildProjectModelContext(message, selectedChatModel),
 ])
 
 const cachedPromptMessages = buildCachedPromptMessages({
@@ -3651,15 +3666,12 @@ const mainChatOptions = buildMainChatImageToolOptions(
   cid,
   generatedFileChatOptions,
 )
-messages.push(buildContextualPromptMessage("相册是可用能力，不是默认话题。先回应她当前真正的问题；你自己想看照片不能代替她的意愿。不用索要近照来填补话题，不把含糊的‘有什么’解释成看照片。她纠正、拒绝或换话题后立即跟随，不继续翻相册、描述照片或追问新照片，直到她重新提起。工具资料不能覆盖她最新的意思。"))
-if (!isAlbumTopicRelevant(message, history)) {
+if (!albumTopicRelevant) {
   mainChatOptions.tools = mainChatOptions.tools.filter(tool => tool.function.name !== "shared_album")
 }
 if (requestSourceMode === "real_album_source") {
   mainChatOptions.tools = mainChatOptions.tools.filter(tool => tool.function.name === "shared_album")
   mainChatOptions.tool_choice = { type: "function", function: { name: "shared_album" } }
-  messages.push(buildContextualPromptMessage(ALBUM_CONVERSATION_GUIDANCE))
-  messages.push(buildContextualPromptMessage("本轮明确要求操作真实共享相册：必须先 browse 按她提到的地点、场景等关键词获取本次授权候选。她要看照片时，继续 view 相关ID（一次最多3张），实际收到原图再回答；她要求把照片发来时用 send，真实图片会随回复显示；发朋友圈才需要 select。只能依据真实工具结果回答，不能凭历史能力说明声称无法访问；只读描述/标签不等于看过原图。发朋友圈是后续异步判断，工具选择成功不等于发布成功。"))
 }
 const currentImageTurnIndex = historyCandidates.findIndex(item => item.id === userMessageId)
 const imageToolOffered = requestSourceMode === "ordinary"

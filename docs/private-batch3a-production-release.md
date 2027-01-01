@@ -2,6 +2,8 @@
 
 发布窗口为 2027-01-01（Asia/Shanghai）。范围为跨来源主动联系及表达连续性。沿用 151 项关联回归、6 项隔离 SQL 验收和五种来源的原生 PostgreSQL 并发证据。
 
+第三批 A 生产发布已关闭，以本记录的生产验收和调度恢复结果为准。
+
 ## Git 与生产目标
 
 - 发布提交 `cfccd5002e882583044ca4bfc4f55b7ed3130cde` 已推送到 Private `main`。GitHub 上 Vercel 状态为 success。09:11:29 创建的生产部署 `dpl_BWMVixu6AiPXy1iDRdenRyhb9DJb` 为 READY。独立核对 Git SHA 一致，生产别名 `memory-api-beta.vercel.app` 已指向该部署，Functions 为 12/12。 [第三批 A 生产部署](https://vercel.com/hxj1/memory-api/BWMVixu6AiPXy1iDRdenRyhb9DJb)

@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs"
 import test from "node:test"
 import { pathToFileURL } from "node:url"
 import { readSyncedOwnedCoreSnapshot } from "../lib/coreMemorySnapshot.js"
+import { selectSummarySegmentsForPrompt } from "../lib/summarySegments.js"
 
 const engine = process.env.XIAOC_TEST_PGLITE_DIR
   ? pathToFileURL(`${process.env.XIAOC_TEST_PGLITE_DIR}/index.js`)
@@ -27,8 +28,9 @@ test("synthetic PostgreSQL schema exercises live Core and ordered preference com
   const db = await PGlite.create({ extensions: { pgcrypto, "uuid-ossp": uuid_ossp } })
   t.after(() => db.close())
   await db.exec(`
-    create role anon; create role authenticated; create role service_role;
+    create role anon; create role authenticated; create role service_role bypassrls;
     create table messages (id uuid primary key, user_id text, conversation_id text, role text, content text, created_at timestamptz, metadata jsonb);
+    grant select on messages to service_role;
     create table conversations (conversation_id text primary key, user_id text);
     create table conversation_summary (conversation_id text primary key, summary text, updated_at timestamptz,
       last_summarized_at timestamptz, summary_segments jsonb not null default '[]');
@@ -66,14 +68,16 @@ test("synthetic PostgreSQL schema exercises live Core and ordered preference com
   const pin = (id, active, key) => query(
     "select xiaoc_memory_set_pin('user',$1,$2,0,'fixture',$3)", [id, active, key],
   )
-  const readAddress = async conv => (await query(
+  const readChatState = async conv => (await query(
     "select xiaoc_read_chat_memory_state('user',$1) as state", [conv],
-  )).state.address
+  )).state
+  const readAddress = async conv => (await readChatState(conv)).address
   const sync = async (conv, refresh = true) => readSyncedOwnedCoreSnapshot(await query(
     "select * from xiaoc_memory_sync_owned_core_snapshot('user',$1,$2)", [conv, refresh],
   ))
 
-  const original = await oldCapture(await add("A", "可以叫我木星。", 0), "她希望我叫她木星。")
+  const originalSource = await add("A", "可以叫我木星。", 0)
+  const original = await oldCapture(originalSource, "她希望我叫她木星。")
   await pin(original, true, "fixture-initial")
   let effective
 
@@ -95,6 +99,42 @@ test("synthetic PostgreSQL schema exercises live Core and ordered preference com
       assert.deepEqual(first.createdAt, next.createdAt)
       assert.equal(first.hash, next.hash)
     }
+  })
+
+  await t.test("summary correction uses only owner and window scoped user evidence, preserving stored continuity", async () => {
+    const storedSummary = "她希望我叫她木星。\n\n她和小C一起拼过一张合成拼图。"
+    const coveredUntil = new Date(base + 500).toISOString()
+    const payload = [{ id: "fixture-summary", covered_message_ids: [originalSource.id],
+      covered_until: coveredUntil, content: storedSummary }]
+    await query("update conversation_summary set summary=$1,summary_segments=$2 where conversation_id='A'", [storedSummary, JSON.stringify(payload)])
+    const baseline = await readChatState("A")
+    assert.deepEqual(Object.keys(baseline).sort(), ["address", "core"])
+    await db.exec(readFileSync("supabase_private_main_chat_summary_evidence.sql", "utf8"))
+    const actual = await readChatState("A")
+    assert.deepEqual(actual.core, baseline.core)
+    assert.deepEqual(actual.address, baseline.address)
+    assert.equal(actual.address.address_user.id, effective)
+    assert.deepEqual(actual.superseded_summary_facts.map(fact => ({
+      ...fact, replaced_before: new Date(fact.replaced_before).toISOString(),
+    })), [{
+      source_message_id: originalSource.id, content: "她希望我叫她木星。",
+      replaced_before: new Date(base + 2000).toISOString(),
+    }])
+    assert.deepEqual((await readChatState("B")).superseded_summary_facts, [])
+    await assert.rejects(readChatState("foreign"), { message: "OWNED_CORE_CONVERSATION_NOT_FOUND" })
+    await db.exec("set role service_role")
+    try {
+      assert.deepEqual(await readChatState("A"), actual)
+    } finally {
+      await db.exec("reset role")
+    }
+    assert.equal(selectSummarySegmentsForPrompt(payload, [], 1600, {
+      supersededFacts: actual.superseded_summary_facts,
+    }).content, "她和小C一起拼过一张合成拼图。")
+    assert.deepEqual(await query("select summary, summary_segments from conversation_summary where conversation_id='A'"), {
+      summary: storedSummary, summary_segments: payload,
+    })
+    await query("update conversation_summary set summary=null,summary_segments='[]' where conversation_id='A'")
   })
 
   await t.test("reaffirmation protects against a delayed reversal without rebuilding", async () => {

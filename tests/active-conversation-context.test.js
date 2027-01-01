@@ -318,11 +318,16 @@ const exam = {
 }
 
 {
-  const prompt = formatActiveConversationContext(
-    { items: [exam] },
-    { recentMessageIds: ["message-exam"] }
-  )
-  assert.equal(prompt, "")
+  const transient = { ...exam, kind: "transient", source_role: "user" }
+  const source = { id: exam.source_message_id, role: "user", content: `${exam.topic}：${exam.context}` }
+  const render = (item, recentMessages) => formatActiveConversationContext({ items: [item] }, { recentMessages })
+  assert.equal(render(transient, [source]), "")
+  assert.match(render(exam, [source]), /周五公司内部考试/)
+  assert.match(render({ ...transient, status: "waiting" }, [source]), /周五公司内部考试/)
+  assert.match(render({ ...transient, last_referenced_message_id: "newer" }, [source]), /周五公司内部考试/)
+  assert.match(render(transient, [{ ...source, content: `${source.content}，后来推迟了` }]), /周五公司内部考试/)
+  assert.match(render(transient, [{ ...source, role: "assistant", metadata: { crossWindowHistoryDerived: true } }]), /周五公司内部考试/)
+  assert.match(render(transient, []), /周五公司内部考试/)
 }
 
 {

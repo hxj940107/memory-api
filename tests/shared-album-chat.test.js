@@ -1,7 +1,8 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
-import { readSharedAlbum, executeSharedAlbumTool, isRealAlbumRequest, mayPublishAlbum, albumReplyState, assertImageCreationSource } from "../lib/sharedAlbumChat.js"
+import { readSharedAlbum, executeSharedAlbumTool, isRealAlbumRequest, mayPublishAlbum, albumReplyState, assertImageCreationSource, buildSharedAlbumPrompt } from "../lib/sharedAlbumChat.js"
+import { isAlbumTopicRelevant } from "../lib/sharedAlbumIntent.js"
 import { generateChatImage } from "../lib/chatImageGeneration.js"
 import { buildMainChatImageToolOptions } from "../lib/chatImageGeneration.js"
 const photos = [
@@ -129,7 +130,23 @@ test('album replies preserve conversational purpose without prescribing affectio
   assert.match(ALBUM_CONVERSATION_GUIDANCE,/不凭外貌猜测/)
   assert.match(ALBUM_CONVERSATION_GUIDANCE,/不要求每张照片都夸赞/)
   assert.match(SHARED_TOOL_DESCRIPTION(),/never stop at naming an ID/)
-  assert.ok(readFileSync('api/chat.js','utf8').includes('buildContextualPromptMessage(ALBUM_CONVERSATION_GUIDANCE)'))
+  assert.match(buildSharedAlbumPrompt({ relevant: true, realAlbumRequest: true }), /先 browse 获取本次授权候选/)
+})
+
+test("album context follows the existing user-led tool gate and precedes the real user message", () => {
+  const prompt = (message, history) => buildSharedAlbumPrompt({
+    relevant: isAlbumTopicRelevant(message, history), realAlbumRequest: isRealAlbumRequest(message),
+  })
+  const prior = [{ role: "user", content: "我们聊聊上次的照片" }]
+  for (const message of ["今天有点累", "相册功能跑通了", "不想聊照片了", "换话题", "有什么"]) {
+    assert.equal(prompt(message, prior), "")
+  }
+  assert.equal(prompt("看看", [{ role: "assistant", content: "想看照片吗" }]), "")
+  assert.match(prompt("就这张", prior), /相册话题边界/)
+  assert.match(prompt("从共享相册挑一张发给我", prior), /描述和标签不等于看过原图/)
+  const code = readFileSync("api/chat.js", "utf8")
+  assert.ok(code.indexOf("  buildSharedAlbumPrompt(") < code.indexOf("const currentUserPromptContent"))
+  assert.doesNotMatch(code, /messages\.push\(buildContextualPromptMessage\([^\n]*(?:相册|ALBUM_CONVERSATION)/)
 })
 function SHARED_TOOL_DESCRIPTION() {
   return readFileSync('lib/sharedAlbumChat.js','utf8')

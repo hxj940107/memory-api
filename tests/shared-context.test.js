@@ -33,6 +33,31 @@ assert.match(formatSharedContextForPrompt(context), /她的观点/)
 assert.equal(formatSharedContextForPrompt({ ...context, status: "archived" }), "")
 assert.deepEqual(emptySharedWorkingContext().source_message_ids, [])
 
+{
+  const working_context = {
+    progress: "已审阅合成材料",
+    latest_update: "已审阅合成材料",
+    user_views: ["已审阅合成材料"],
+    field_sources: { progress: ["user-1"], latest_update: ["user-1"], user_views: ["user-1"] },
+  }
+  const same = { ...context, working_context }
+  assert.match(formatSharedContextForPrompt(same), /Progress: 已审阅合成材料[\s\S]*她的观点:/)
+  assert.doesNotMatch(formatSharedContextForPrompt(same), /Latest update:/)
+  assert.match(formatSharedContextForPrompt(same, 1500, { deduplicateFacts: false }), /Latest update:/)
+  for (const latest_update of [[], ["user-2"], ["user-1", "user-2"]]) {
+    const field_sources = { ...working_context.field_sources, latest_update }
+    assert.match(formatSharedContextForPrompt({ ...context, working_context: { ...working_context, field_sources } }), /Latest update:/)
+  }
+  assert.match(formatSharedContextForPrompt({
+    ...context, working_context: { ...working_context, latest_update: "今天仍待合成材料反馈" },
+  }), /Latest update: 今天仍待合成材料反馈/)
+  assert.match(formatSharedContextForPrompt({
+    ...context, working_context: {
+      ...working_context, progress: "合".repeat(240) + "甲", latest_update: "合".repeat(240) + "乙",
+    },
+  }), /Latest update:/)
+}
+
 const unboundBudget = allocateDynamicContextBudget({ totalChars: 7600 })
 const boundBudget = allocateDynamicContextBudget({ totalChars: 7600, hasSharedContext: true })
 assert.equal(unboundBudget.shared, 0)
@@ -199,7 +224,7 @@ const chat = fs.readFileSync("api/chat.js", "utf8")
 const memory = fs.readFileSync("api/memory.js", "utf8")
 assert.match(chat, /hasSharedContext: Boolean\(sharedContext\)/)
 assert.match(chat, /formatSharedContextForPrompt/)
-assert.match(chat, /sharedContextPrompt \? \[sharedContextPrompt\]/)
+assert.match(chat, /sharedContextForRetrieval \? \[sharedContextForRetrieval\]/)
 assert.match(chat, /SHARED_CONTEXT_UPDATE_TURN_THRESHOLD|shouldUpdateSharedContext/)
 assert.match(chat, /loadPendingSharedContextMessages/)
 assert.match(chat, /parse_failure_backoff|getSharedContextParseFailureBackoff/)

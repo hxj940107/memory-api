@@ -14,6 +14,52 @@ function message(id, role, content) {
   return { id: String(id), role, content, created_at: `2026-08-21T00:00:${String(id).padStart(2, "0")}.000Z` }
 }
 
+{
+  const later = "2026-08-21T00:00:03.000Z"
+  const original = "她希望我叫她旧称呼。"
+  const unrelated = "两人此前一起拼过一张合成拼图。"
+  const qualified = `过去：${original}`
+  const paragraph = `${original} 她也给过另一个提示。`
+  const segment = createSummarySegment({
+    id: "before-correction",
+    content: [original, unrelated, qualified, paragraph].join("\n\n"),
+    messages: [message(1, "user", "合成旧证据"), message(2, "assistant", "合成接话")],
+  })
+  const fact = { source_message_id: "1", content: original, replaced_before: later }
+  const render = (input, facts) => selectSummarySegmentsForPrompt([input], [], 1600, {
+    supersededFacts: facts,
+  }).content
+  assert.equal(render(segment, [fact]), [unrelated, qualified, paragraph].join("\n\n"))
+  assert.equal(segment.content, [original, unrelated, qualified, paragraph].join("\n\n"))
+  for (const input of [
+    { ...segment, covered_message_ids: ["2"] },
+    { ...segment, covered_message_ids: [] },
+    { ...segment, covered_until: later },
+    { ...segment, covered_until: null },
+  ]) {
+    assert.equal(render(input, [fact]), input.content)
+  }
+  assert.equal(render(segment, [{ ...fact, content: paragraph }]), segment.content)
+  assert.equal(render(segment, []), segment.content)
+  const namedSections = [
+    "【她明确说过】", `- ${original}`, `- ${unrelated}`, "【小C说过或做过】", `- ${original}`,
+  ]
+  assert.equal(render({ ...segment, content: namedSections.join("\n") }, [fact]),
+    namedSections.filter((_, index) => index !== 1).join("\n"))
+  const nested = [namedSections[0], namedSections[1], "  - 时间为合成对话当日", namedSections[2]].join("\n")
+  assert.equal(render({ ...segment, content: nested }, [fact]), nested)
+  assert.equal(render({ ...segment, content: `${original}\n在合成测试发生时。` }, [fact]),
+    `${original}\n在合成测试发生时。`)
+  const matchingSourceCopy = { ...segment, id: "copy", covered_message_ids: ["2", "1"] }
+  const otherSource = { ...segment, id: "other-source", covered_message_ids: ["59"] }
+  const otherTime = { ...segment, id: "other-time", covered_until: later }
+  assert.deepEqual(
+    selectSummarySegmentsForPrompt([segment, matchingSourceCopy, otherSource, otherTime], [], 1600)
+      .segments.map(item => item.id),
+    ["copy", "other-source", "other-time"]
+  )
+}
+
 // 5. Segment provenance covers exact source message IDs and checkpoint.
 {
   const source = [message(1, "user", "第一件事"), message(2, "assistant", "接住第一件事")]

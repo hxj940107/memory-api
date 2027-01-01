@@ -8,6 +8,7 @@ import { normalizeActiveConversationContext, formatActiveConversationContext } f
 import { recordLastConversation } from "../lib/lastConversationState.js"
 import { buildCachedPromptMessages } from "../lib/promptCaching.js"
 import { normalizeProactiveAttentionCandidates } from "../lib/proactiveAttentionCandidates.js"
+import { commitProactiveContact, isUnknownProactiveDelivery } from "../lib/proactiveContact.js"
 import { queryFixture } from "./helpers/queryFixture.js"
 
 const mobileSource = readFileSync("mobile/XiaoC/src/app/chat.tsx", "utf8")
@@ -246,21 +247,29 @@ test("a background replay returns its old A message without touching the user's 
   const source = readFileSync("api/memory.js", "utf8")
   const start = source.indexOf("async function saveProactiveMessage(")
   const end = source.indexOf("\n}", start) + 2
-  const db = queryFixture({ messages: [{
-    id: "already-delivered", user_id: "fixture-owner", conversation_id: "A",
-    role: "assistant", "metadata->>proactiveTaskId": "fixture-task",
-  }] })
+  let replayCount = 0
   const save = vm.runInNewContext(`${source.slice(start, end)}\nsaveProactiveMessage`, {
+    commitProactiveContact,
+    isUnknownProactiveDelivery,
+    sendPersistedProactivePush() { assert.fail("a replay must not send another push") },
     supabase: {
-      from(table) {
-        assert.equal(table, "messages", "a replay may only look up the delivered message")
-        return db.from(table)
+      from() { assert.fail("a committed replay must not touch tables or the restore pointer") },
+      async rpc(name, args) {
+        ++replayCount
+        assert.equal(name, "xiaoc_commit_proactive_contact")
+        assert.equal(args.p_user_id, "fixture-owner")
+        assert.equal(args.p_work_id, "fixture-task")
+        assert.equal(args.p_conversation_id, "A")
+        return { data: { status: "already_applied", id: "already-delivered", conversation_id: "A" } }
       },
     },
   })
-  assert.equal(await save({
-    user_id: "fixture-owner", conversation_id: "A", task: { id: "fixture-task" },
-  }), "already-delivered")
+  const replay = await save({
+    user_id: "fixture-owner", conversation_id: "A", task: { id: "fixture-task", type: "plan_follow_up" },
+    snapshot: { latest_user_id: null, latest_contact_id: null },
+  })
+  assert.deepEqual({ ...replay }, { messageId: "already-delivered", conversationId: "A" })
+  assert.equal(replayCount, 1)
 })
 
 test("fresh-window prompt keeps shared identity and excludes another window's raw conflict and active topic", async () => {

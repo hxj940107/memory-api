@@ -3,9 +3,13 @@ import { withoutModelMigration } from "./helpers/model-migration-snapshot.js"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { readFileSync } from "node:fs"
+import vm from "node:vm"
 import { estimateTextTokens, selectTokenAwareRecentHistory as history, buildDeterministicHistoryEpoch as epoch } from "../lib/dynamicContextBudget.js"
-import { selectSummarySegmentsForPrompt as summary } from "../lib/summarySegments.js"
+import { normalizeSummarySegments, selectSummarySegmentsForPrompt as summary } from "../lib/summarySegments.js"
 import { buildCachedPromptMessages } from "../lib/promptCaching.js"
+import { getSummaryTrust } from "../lib/summaryPolicy.js"
+import { normalizeAssistantOutput } from "../lib/assistantOutput.js"
+import { CONTEXT_BUDGET, trimText } from "../lib/aiConfig.js"
 
 const turn = (n, text = "Synthetic complete statement.") => [
   { id: `${n}u`, role: "user", content: text, created_at: `2026-01-01T00:${String(n).padStart(2, "0")}:00Z` },
@@ -129,6 +133,30 @@ test("oversized latest summary: whole older fallback explicitly marked; no slici
   assert.equal(partials.partialOverlapIds.length, 1)
 })
 
+test("an ambiguous correction keeps trusted folded history in the actual chat assembly", async () => {
+  const text = "We finished a synthetic puzzle together."
+  const source = readFileSync("api/chat.js", "utf8")
+  const start = source.indexOf('let summaryMemory = ""')
+  const end = source.indexOf("let dynamicMemory = []", start)
+  for (const summary_segments of [[], [segment("s", text, ["fixture-source"])]]) {
+    const result = await vm.runInNewContext(`(async () => {
+      ${source.slice(start, end)}
+      return [summaryMemory, summaryMemoryForRetrieval]
+    })()`, {
+      supabase: { from: () => ({
+        select() { return this },
+        eq() { return this },
+        async maybeSingle() { return { data: { summary: text, summary_segments, updated_at: "2026-12-31T01:00:00Z" } } },
+      }) },
+      cid: "fixture-conversation", attributionCorrectionContext: "fixture correction hint",
+      getSummaryTrust, normalizeSummarySegments, selectSummarySegmentsForPrompt: summary,
+      promptHistory: [], CONTEXT_BUDGET, supersededSummaryFacts: [],
+      normalizeAssistantOutput, trimText,
+    })
+    assert.deepEqual(Array.from(result), [text, ""])
+  }
+})
+
 test("protect approved Persona, Memory and prompt assembly at the deployed baseline", () => {
   for (const file of ["lib/promptCaching.js", "lib/aiConfig.js", "lib/memoryContextGateway.js", "lib/xiaocMemoryOwnedRetrievalAdapter.js", "prompt/system.md", "prompt/relationship.md"]) {
     assert.equal(readFileSync(file, "utf8"), execFileSync("git", ["show", `b100ff2:${file}`], { encoding: "utf8" }))
@@ -141,7 +169,16 @@ test("protect approved Persona, Memory and prompt assembly at the deployed basel
   ]) {
     const region = text => text.slice(text.indexOf(start), text.indexOf(end, text.indexOf(start)))
     assert.ok(region(source).length > 100)
-    assert.equal(region(source), region(baseline))
+    const approved = region(baseline)
+      .replaceAll("sharedContextPrompt ? [sharedContextPrompt]", "sharedContextForRetrieval ? [sharedContextForRetrieval]")
+      .replaceAll("summaryMemory ? [summaryMemory]", "summaryMemoryForRetrieval ? [summaryMemoryForRetrieval]")
+      .replace(
+        '    ? buildOptionalContextSection("Web Search｜联网搜索结果", webSearch)\n    : "",',
+        '    ? buildOptionalContextSection("Web Search｜联网搜索结果", webSearch)\n    : "",\n'
+        + '  buildSharedAlbumPrompt({ relevant: albumTopicRelevant, realAlbumRequest: requestSourceMode === "real_album_source" }),\n'
+        + '  buildProjectModelContext(message, selectedChatModel),'
+      )
+    assert.equal(region(source), approved)
   }
   const messages = buildCachedPromptMessages({
     persona: "Persona fixture", relationshipContract: "Relationship fixture", coreMemorySnapshot: "Core fixture",
