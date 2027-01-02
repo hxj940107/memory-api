@@ -1025,12 +1025,11 @@ async function createXiaoCReplyForMomentComment({
   user_id,
   moment_id,
   userComment,
-  userName,
-  parentCommentId,
+  replyTarget,
 }) {
   const { data: moment, error: momentError } = await supabase
     .from("moment_entries")
-    .select("id,author,text,created_at")
+    .select("author,text")
     .eq("user_id", user_id)
     .eq("id", moment_id)
     .single()
@@ -1043,25 +1042,12 @@ async function createXiaoCReplyForMomentComment({
     return null
   }
 
-  const { data: recentComments } = await supabase
-    .from("moment_comments")
-    .select("author_type,author_name,content,created_at")
-    .eq("user_id", user_id)
-    .eq("moment_id", moment_id)
-    .order("created_at", { ascending: false })
-    .limit(6)
-
-  const commentContext = (recentComments || [])
-    .reverse()
-    .map((comment) => {
-      const name =
-        comment.author_type === "xiaoc"
-          ? "小C"
-          : comment.author_name || userName || "小天使"
-
-      return `${name}：${trimText(comment.content, 120)}`
-    })
-    .join("\n")
+  const context = [`朋友圈原帖（${moment.author || "未标注作者"}）：\n${trimText(moment.text, 240)}`]
+  if (replyTarget) {
+    const author = replyTarget.author_type === "xiaoc" ? "小C" : "小天使"
+    context.push(`小天使回复的评论（${author}）：\n${trimText(replyTarget.content, 120)}`)
+  }
+  context.push(`小天使刚刚说：\n${trimText(userComment.content, 160)}`)
 
   const rawReply = await callSmallLLM([
     {
@@ -1070,16 +1056,7 @@ async function createXiaoCReplyForMomentComment({
     },
     {
       role: "user",
-      content: `
-朋友圈正文：
-${trimText(moment.text, 240)}
-
-最近评论：
-${commentContext || "暂无"}
-
-她刚刚评论：
-${trimText(userComment, 160)}
-`
+      content: context.join("\n\n"),
     }
   ], { requestPurpose: "moment_comment_reply" })
 
@@ -1097,7 +1074,7 @@ ${trimText(userComment, 160)}
       author_type: "xiaoc",
       author_name: "小C",
       content,
-      parent_id: parentCommentId || null,
+      parent_id: userComment.id,
     })
     .select()
     .single()
@@ -7120,10 +7097,11 @@ export default async function handler(req, res) {
           })
         }
 
+        let replyTarget = null
         if (parent_id) {
           const { data: parentComment, error: parentError } = await supabase
             .from("moment_comments")
-            .select("id")
+            .select("author_type,content")
             .eq("id", parent_id)
             .eq("user_id", user_id)
             .eq("moment_id", moment_id)
@@ -7140,6 +7118,8 @@ export default async function handler(req, res) {
               error: "reply target not found"
             })
           }
+
+          replyTarget = parentComment
         }
 
         const { data, error } = await supabase
@@ -7169,9 +7149,8 @@ export default async function handler(req, res) {
             xiaocReply = await createXiaoCReplyForMomentComment({
               user_id,
               moment_id,
-              userComment: content,
-              userName: author_name,
-              parentCommentId: data.id,
+              userComment: data,
+              replyTarget,
             })
           } catch (replyError) {
             console.error("moment xiaoc reply failed:", privateErrorFields(replyError))
