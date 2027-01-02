@@ -142,7 +142,7 @@ test("schema supports ledger identity; ledger is never a runnable pending task",
   assert.match(source, /generation = contactReservation\?\.generation \|\|/)
 })
 
-test("approved Persona and inactivity generation change only the recent-contact material", () => {
+test("inactivity generation preserves its baseline apart from contact history and usage attribution", () => {
   const baseline = file => execFileSync("git", ["show", `b100ff2:${file}`], { encoding: "utf8" })
   for (const file of ["prompt/system.md", "prompt/relationship.md", "lib/aiConfig.js"]) {
     assert.equal(readFileSync(file, "utf8"), baseline(file))
@@ -156,9 +156,13 @@ test("approved Persona and inactivity generation change only the recent-contact 
     '  : "暂无"}',
   ].join("\n")
   const previous = generation(baseline("api/memory.js"))
+  const requestPurpose = 'requestPurpose: "inactivity_generation",'
   assert.ok(previous.includes(oldContactBlock))
-  assert.equal(generation(readFileSync("api/memory.js", "utf8")),
-    previous.replace(oldContactBlock, "${formatProactiveContactHistory(recentContext.contactHistory)}"))
+  assert.ok(previous.includes(requestPurpose))
+  const expected = previous
+    .replace(oldContactBlock, "${formatProactiveContactHistory(recentContext.contactHistory)}")
+    .replace(requestPurpose, `${requestPurpose} usageAttemptKind: task.payload?.background_retry_count > 0 ? "retry" : "primary",`)
+  assert.equal(generation(readFileSync("api/memory.js", "utf8")), expected)
   const validation = text => text.slice(text.indexOf("export function validateInactivityGeneration("))
   assert.equal(validation(readFileSync("lib/inactivityGeneration.js", "utf8")), validation(baseline("lib/inactivityGeneration.js")))
 })
